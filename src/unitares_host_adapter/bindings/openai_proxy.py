@@ -19,7 +19,8 @@ the user's model worse:
   use), not enforcement — chat has no tool calls to block.
 - **Opt-in enforcement** (``mode="enforce"``). The check-in is awaited *before*
   forwarding; a blocking verdict returns a refusal instead of calling the
-  model. Still fail-open on governance error.
+  model. Still fail-open on governance error. A server without an assessor has
+  no verdicts to enforce: requests are forwarded and a warning says so once.
 
 Only ``/v1/chat/completions`` is governed; every other path is forwarded
 verbatim so the proxy is a drop-in replacement for the upstream base URL.
@@ -39,6 +40,7 @@ from typing import Any, Optional
 import httpx
 
 from unitares_host_adapter.core import UnitaresAdapter
+from unitares_host_adapter.types import CheckpointRecorded
 
 # Hop-by-hop headers must not be forwarded across the proxy boundary.
 _HOP_BY_HOP = frozenset({
@@ -135,6 +137,10 @@ class GovernanceProxy:
         verdict = await self.adapter.checkin(
             _summarize(body), response_mode="minimal", complexity=0.1
         )
+        if isinstance(verdict, CheckpointRecorded):
+            if self.mode == "enforce":
+                self.adapter.disclose_unassessed("enforce mode", "every request is forwarded")
+            return None
         if self.mode == "enforce" and verdict.blocks:
             return verdict.message or "UNITARES governance blocked this request."
         return None

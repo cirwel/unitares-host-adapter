@@ -29,6 +29,8 @@ The catalog page renders the README from its pinned commit. Editing this reposit
 
 You need **Hermes Agent 0.21.0 or later** and a reachable UNITARES Streamable HTTP MCP server. The plugin does not start a server for you. If you need one, follow the [UNITARES install](https://github.com/cirwel/unitares#install) (`uvx unitares` on your own machine, or Docker); its default local endpoint is `http://127.0.0.1:8767/mcp/`.
 
+**With `uvx unitares`, turn on check-in scores first.** That install records check-ins without scoring them, and catalog version 0.3.3 mistakes the reply for a failure: it stops reporting after three turns. Set `check_in_scores = true` in the server's `settings.toml` (`uvx unitares status` shows where it is), then run `uvx unitares stop` and `uvx unitares`. The code on `master` does not need this.
+
 Install the reviewed version from the catalog UI or CLI:
 
 ```bash
@@ -88,6 +90,7 @@ The code on `master` adds the following behavior. It is **not included in the cu
 - **Local continuity hints:** up to 200 Hermes session IDs, their UNITARES UUIDs, and timestamps are retained in `<HERMES_HOME>/plugin-data/unitares/sessions.json`. No `client_session_id` or proof tokens are persisted. This records ancestry; it does not let a new process act as the predecessor.
 - **Numeric observations:** received tool callbacks are counted locally. Turn reports include tool-call and error counts, accumulated tool duration, and elapsed time since the turn-start hook, in milliseconds when available. Counting makes no network call and sends no tool text.
 - **Presence release:** finalize/reset attempts to release server presence when supported, then drops the in-memory binding. The lineage map remains for a later successor.
+- **Servers that do not score check-ins:** a check-in recorded without a policy action counts as a success, so reporting continues. No action is invented for it.
 
 If the lineage map is missing, unreadable, or its parent entry has been dropped from the bounded history, work continues with a fresh identity. Candidate coverage is exercised in [continuity tests](tests/test_hermes_continuity.py); those tests do not establish a successful live rollout.
 
@@ -108,6 +111,7 @@ Check `hermes plugins list` and warnings in your active profile's `logs/` direct
 | No identity or check-ins | Complete a turn, check the URL and server availability, and inspect hook warnings. Confirm the dashboard is connected to the same server. |
 | HTTP 421 / refused Host | Add the hostname and port used in the client URL to the **server's** `UNITARES_MCP_ALLOWED_HOSTS`, then restart the server. Version 0.3.2 names this setting in its warning; older catalog pins may only log an exception type. |
 | Authentication failure | Set `UNITARES_BEARER` to a token accepted by your server and restart Hermes. |
+| Reports stop after three turns with `uvx unitares` | Version 0.3.3 needs `check_in_scores = true` on that server. See [Install and enable](#install-and-enable). |
 | Hook warnings followed by silence | Three consecutive failures open the session's circuit breaker. Fix the cause, then reset the session or restart Hermes. |
 | Public tool contract incompatibility | The server must advertise `sync_state` and either `onboard` or `start_session`. Check the server version and advertised tool configuration. |
 | No lineage or numeric turn observations | Check the installed version. The reviewed 0.3.3 plugin does not implement the 0.4.0a1 candidate features. |
@@ -191,7 +195,7 @@ Per-tool modes require explicit registration **and matching hook declarations** 
 
 | Registration option | Add to `provides_hooks` | Behavior |
 |---|---|---|
-| `enable_gate=True` | `pre_tool_call` | Ask governance before a tool call; block on a blocking policy action (`pause` or `reject`). Errors remain fail-open. |
+| `enable_gate=True` | `pre_tool_call` | Ask governance before a tool call; block on a blocking policy action (`pause` or `reject`). Errors remain fail-open. On a server that does not score check-ins, nothing is blocked, and one warning in the log says so. |
 | `enable_ambient=True` | `transform_tool_result` | Append governance annotations to tool results the agent sees. |
 | `enable_outcomes=True` | `post_tool_call` | Send tool success/failure observations. |
 

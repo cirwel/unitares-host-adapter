@@ -5,6 +5,7 @@ from unitares_host_adapter.transport import StreamableHTTPTransport, TransportEr
 from unitares_host_adapter.types import (
     AnnotatedResult,
     BlockDirective,
+    CheckpointRecorded,
     LocalConfigError,
     MissingServerURLError,
     ServerRejectedHostError,
@@ -22,6 +23,7 @@ __all__ = [
     "ServerRejectedHostError",
     "Verdict",
     "BlockDirective",
+    "CheckpointRecorded",
     "AnnotatedResult",
     "__version__",
 ]

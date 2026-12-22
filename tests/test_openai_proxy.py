@@ -15,7 +15,7 @@ pytest.importorskip("starlette")
 from starlette.testclient import TestClient  # noqa: E402
 
 from unitares_host_adapter.bindings.openai_proxy import GovernanceProxy, build_app  # noqa: E402
-from unitares_host_adapter.types import Verdict  # noqa: E402
+from unitares_host_adapter.types import CheckpointRecorded, Verdict  # noqa: E402
 
 
 class FakeAdapter:
@@ -27,6 +27,7 @@ class FakeAdapter:
         self.checkin_raises = checkin_raises
         self.starts: list[str] = []
         self.checkins: list[str] = []
+        self.disclosed: list[tuple[str, str]] = []
 
     async def on_session_start(self, session_id: str, *, purpose: str = "", **_: Any) -> None:
         if self.start_raises:
@@ -38,6 +39,9 @@ class FakeAdapter:
             raise RuntimeError("checkin failed")
         self.checkins.append(purpose)
         return self.verdict
+
+    def disclose_unassessed(self, feature: str, effect: str) -> None:
+        self.disclosed.append((feature, effect))
 
 
 def _make(verdict=None, *, mode="observe", upstream_handler=None, **fake_kw):
@@ -98,6 +102,16 @@ def test_enforce_blocks_on_pause_and_does_not_forward():
     assert choice["finish_reason"] == "content_filter"
     assert "high risk" in choice["message"]["content"]
     assert calls == []  # upstream never called
+
+
+@pytest.mark.parametrize("mode, disclosed", [("observe", 0), ("enforce", 1)])
+def test_unassessed_checkin_forwards_and_enforce_discloses_it(mode, disclosed):
+    app, adapter, calls = _make(CheckpointRecorded(checkpoint={"status": "accepted"}), mode=mode)
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json=CHAT_BODY)
+    assert response.json()["choices"][0]["message"]["content"] == "hi"
+    assert len(calls) == 1 and len(adapter.checkins) == 1
+    assert len(adapter.disclosed) == disclosed
 
 
 def test_enforce_allows_on_proceed_and_forwards():

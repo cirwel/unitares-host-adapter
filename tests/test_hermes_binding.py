@@ -304,6 +304,41 @@ def test_tool_hooks_can_fall_back_to_task_id_when_session_id_missing() -> None:
     assert adapter.events[0][1] == ("task-only",)
 
 
+def test_unassessed_receipts_never_open_the_session_circuit(caplog) -> None:
+    """Recording without a verdict is a success, through the real parser."""
+    from unitares_host_adapter.core import UnitaresAdapter
+
+    class RecordingTransport:
+        def __init__(self) -> None:
+            self.checkins = 0
+
+        async def list_tools(self) -> set[str]:
+            return {"start_session", "sync_state", "record_result"}
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if name != "sync_state":
+                return {"success": True, "client_session_id": "s", "agent_uuid": "u"}
+            self.checkins += 1
+            return {
+                "success": True,
+                "assessor": "none",
+                "checkpoint": {"checkpoint_id": f"c{self.checkins}", "status": "accepted"},
+            }
+
+    ctx = FakeCtx()
+    transport = RecordingTransport()
+    register(ctx, adapter=UnitaresAdapter(transport), enable_gate=True)
+    ctx.hooks["pre_llm_call"](session_id="unassessed", model="m", platform="cli")
+    for _ in range(4):
+        ctx.hooks["post_llm_call"](session_id="unassessed", assistant_response="response")
+    assert transport.checkins == 4
+    assert caplog.records == []
+
+    assert ctx.hooks["pre_tool_call"](session_id="unassessed", tool_name="Read", args={}) is None
+    assert transport.checkins == 5
+    assert "tool gate has no effect" in caplog.text
+
+
 def test_turn_checkin_failures_open_a_fail_open_session_circuit() -> None:
     """A broken governance endpoint must not fail or retry on every Hermes turn."""
 
