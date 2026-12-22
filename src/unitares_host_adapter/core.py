@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Optional, Protocol
 
 from unitares_host_adapter.types import (
     AnnotatedResult,
     BlockDirective,
+    CheckpointRecorded,
     ResponseMode,
     Verdict,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class MCPTransport(Protocol):
@@ -59,6 +63,7 @@ class UnitaresAdapter:
         self._agent_uuid: Optional[str] = None
         self._release_unsupported = False
         self._available_tools: Optional[set[str]] = None
+        self._unassessed_disclosed: set[str] = set()
 
     @property
     def session_id(self) -> Optional[str]:
@@ -184,8 +189,12 @@ class UnitaresAdapter:
         epistemic_class: Optional[str] = None,
         provenance_context: Optional[dict[str, Any]] = None,
         afferents: Optional[dict[str, float]] = None,
-    ) -> Verdict:
+    ) -> Verdict | CheckpointRecorded:
         """Mode 1: Explicit delivery. Agent initiates a check-in.
+
+        Returns ``CheckpointRecorded`` instead of a ``Verdict`` when the server
+        runs without an assessor: the check-in is on record, and nothing
+        decided whether the work should proceed.
 
         ``afferents`` are numeric host measurements sent as
         ``sensor_data.afferents``; the server records them as measurement-only
@@ -213,7 +222,7 @@ class UnitaresAdapter:
         safe_provenance["public_operation"] = "sync_state"
         arguments["provenance_context"] = safe_provenance
         raw = await self._transport.call_tool("sync_state", self._bind(arguments))
-        return self._verdict_from_raw(raw)
+        return self._recorded_from_raw(raw) or self._verdict_from_raw(raw)
 
     async def gate(
         self,
@@ -231,6 +240,9 @@ class UnitaresAdapter:
         tool context is folded into response_text (the server has no
         tool_context parameter). Low complexity keeps these synthetic check-ins
         from inflating the agent's state.
+
+        A server without an assessor records the call but decides nothing, so
+        the call is allowed and a warning says the gate has no effect there.
         """
         await self._ensure_tools({"sync_state"})
         raw = await self._transport.call_tool(
@@ -241,6 +253,9 @@ class UnitaresAdapter:
                 "response_mode": "minimal",
             }),
         )
+        if self._recorded_from_raw(raw):
+            self.disclose_unassessed("tool gate", "every tool call is allowed")
+            return None
         verdict = self._verdict_from_raw(raw)
         if verdict.blocks:
             return BlockDirective(
@@ -270,6 +285,9 @@ class UnitaresAdapter:
                 **_mode_args(response_mode),
             }),
         )
+        if self._recorded_from_raw(raw):
+            self.disclose_unassessed("ambient mode", "tool results are not annotated")
+            return AnnotatedResult(result=result, annotation="")
         verdict = self._verdict_from_raw(raw)
         annotation = _format_ambient(verdict)
         return AnnotatedResult(result=result, annotation=annotation)
@@ -307,6 +325,40 @@ class UnitaresAdapter:
             "record_result",
             self._bind(arguments),
         )
+
+    def disclose_unassessed(self, feature: str, effect: str) -> None:
+        """Warn, once per feature, that this server supplies no policy decision.
+
+        Without it, a gate that never blocks looks the same as one that
+        approved every call.
+        """
+        if feature in self._unassessed_disclosed:
+            return
+        self._unassessed_disclosed.add(feature)
+        _LOGGER.warning(
+            "UNITARES %s has no effect: this server records check-ins without "
+            "assessing them, so %s.",
+            feature,
+            effect,
+        )
+
+    @staticmethod
+    def _recorded_from_raw(raw: dict[str, Any]) -> Optional[CheckpointRecorded]:
+        """The receipt for a check-in recorded with no assessor, else ``None``.
+
+        Only an explicit ``assessor: "none"`` with an accepted checkpoint
+        counts. Any other reply without a policy action stays an error.
+        """
+        checkpoint = raw.get("checkpoint")
+        if (
+            raw.get("success") is True
+            and "error" not in raw
+            and raw.get("assessor") == "none"
+            and isinstance(checkpoint, dict)
+            and checkpoint.get("status") == "accepted"
+        ):
+            return CheckpointRecorded(checkpoint=checkpoint, raw=raw)
+        return None
 
     @staticmethod
     def _verdict_from_raw(raw: dict[str, Any]) -> Verdict:

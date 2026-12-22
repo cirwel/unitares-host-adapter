@@ -22,6 +22,19 @@ class Verdict:
 
 
 @dataclass(frozen=True)
+class CheckpointRecorded:
+    """A check-in the server recorded without assessing it (``assessor: "none"``).
+
+    The recording succeeded and no policy decision exists, so there is no
+    ``action`` and no ``blocks``: reading either as "proceed" would report an
+    approval nobody gave.
+    """
+
+    checkpoint: dict[str, Any]
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class BlockDirective:
     """A block directive returned from the gated delivery mode.
 

@@ -751,3 +751,57 @@ async def test_sync_state_receipt_v1_shapes_parse_cleanly(
     assert verdict.blocks is expected_blocks
     assert verdict.margin is None
     assert verdict.raw is receipt
+
+
+# The reply shapes a server returns with UNITARES_CHECKIN_ASSESSOR=none.
+UNASSESSED = {
+    "success": True,
+    "tool": "sync_state",
+    "assessor": "none",
+    "checkpoint": {
+        "checkpoint_id": "c1",
+        "seq": 4,
+        "status": "accepted",
+        "assessment": {"assessor": "none", "status": "not_requested", "automatic_replay": False},
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extras", [{}, {"schema": "sync_state.receipt.v1"}])
+async def test_unassessed_checkin_is_a_record_without_a_verdict(extras):
+    from unitares_host_adapter import CheckpointRecorded
+
+    raw = {**UNASSESSED, **extras}
+    result = await UnitaresAdapter(EnvelopeTransport(raw)).checkin("work")
+    assert isinstance(result, CheckpointRecorded)
+    assert result.checkpoint == raw["checkpoint"] and result.raw is raw
+    assert not hasattr(result, "action") and not hasattr(result, "blocks")
+
+
+@pytest.mark.asyncio
+async def test_gate_and_ambient_say_once_that_nothing_was_assessed(caplog):
+    adapter = UnitaresAdapter(EnvelopeTransport(UNASSESSED))
+    for _ in range(3):
+        assert await adapter.gate("Read", {}) is None
+        assert (await adapter.annotate("Read", {}, "output")).render() == "output"
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 2
+    assert "tool gate has no effect" in warnings[0] and "every tool call is allowed" in warnings[0]
+    assert "ambient mode has no effect" in warnings[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"assessor": "eisv"},
+        {"success": False},
+        {"error": "refused"},
+        {"checkpoint": {"status": "unconfirmed"}},
+        {"checkpoint": None},
+    ],
+)
+async def test_only_an_accepted_unassessed_checkpoint_counts_as_recorded(change):
+    with pytest.raises(ValueError):
+        await UnitaresAdapter(EnvelopeTransport({**UNASSESSED, **change})).checkin("work")
