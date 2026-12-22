@@ -27,7 +27,7 @@ The catalog page renders the README from its pinned commit. Editing this reposit
 
 ### Install and enable
 
-You need **Hermes Agent 0.21.0 or later** and a reachable UNITARES Streamable HTTP MCP server. The plugin does not start a server for you. If you need one, follow the [UNITARES Docker install](https://github.com/cirwel/unitares#install); its default local endpoint is `http://127.0.0.1:8767/mcp/`.
+You need **Hermes Agent 0.21.0 or later** and a reachable UNITARES Streamable HTTP MCP server. The plugin does not start a server for you. If you need one, follow the [UNITARES install](https://github.com/cirwel/unitares#install) (`uvx unitares` on your own machine, or Docker); its default local endpoint is `http://127.0.0.1:8767/mcp/`.
 
 Install the reviewed version from the catalog UI or CLI:
 
