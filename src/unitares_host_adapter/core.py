@@ -344,18 +344,24 @@ class UnitaresAdapter:
 
     @staticmethod
     def _recorded_from_raw(raw: dict[str, Any]) -> Optional[CheckpointRecorded]:
-        """The receipt for a check-in recorded with no assessor, else ``None``.
+        """The receipt for an accepted check-in with no new assessment, else ``None``.
 
-        Only an explicit ``assessor: "none"`` with an accepted checkpoint
-        counts. Any other reply without a policy action stays an error.
+        Only an accepted checkpoint from a no-assessor server
+        (``assessor: "none"``) or an explicit accepted idempotent replay
+        (``checkpoint.idempotent_replay: True``) counts. Any other reply
+        without a policy action stays an error so broken or unconfirmed
+        assessments are never mistaken for approval.
         """
         checkpoint = raw.get("checkpoint")
         if (
             raw.get("success") is True
             and "error" not in raw
-            and raw.get("assessor") == "none"
             and isinstance(checkpoint, dict)
             and checkpoint.get("status") == "accepted"
+            and (
+                raw.get("assessor") == "none"
+                or checkpoint.get("idempotent_replay") is True
+            )
         ):
             return CheckpointRecorded(checkpoint=checkpoint, raw=raw)
         return None

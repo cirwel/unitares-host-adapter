@@ -1,0 +1,232 @@
+{
+  "source_repository": "https://github.com/cirwel/unitares",
+  "source_revision": "0c12769c25918e483e8e81bc48639353b336bcf9",
+  "builder": "src.mcp_handlers.middleware.envelope_step.build_experience_envelope",
+  "invocation": [
+    "sync_state",
+    "process_agent_update",
+    "payload",
+    "arguments"
+  ],
+  "cases": [
+    {
+      "name": "scores-on-receipt-proceed",
+      "arguments": {
+        "response_mode": "receipt"
+      },
+      "expected": "verdict:proceed",
+      "response": {
+        "success": true,
+        "tool": "sync_state",
+        "schema": "sync_state.receipt.v1",
+        "action": "proceed",
+        "risk_score": 0.14,
+        "checkpoint": {
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "seq": 1,
+          "status": "accepted"
+        }
+      }
+    },
+    {
+      "name": "scores-off-receipt",
+      "arguments": {
+        "response_mode": "receipt"
+      },
+      "expected": "recorded",
+      "response": {
+        "success": true,
+        "tool": "sync_state",
+        "schema": "sync_state.receipt.v1",
+        "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+        "assessor": "none",
+        "checkpoint": {
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "seq": 1,
+          "status": "accepted"
+        }
+      }
+    },
+    {
+      "name": "scores-off-minimal",
+      "arguments": {
+        "response_mode": "minimal"
+      },
+      "expected": "recorded",
+      "response": {
+        "success": true,
+        "tool": "sync_state",
+        "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+        "assessor": "none",
+        "checkpoint": {
+          "schema": "checkpoint.acceptance.v1",
+          "status": "accepted",
+          "acceptance_retry_idempotent": true,
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "event_id": "11111111-1111-4111-8111-111111111111",
+          "identity_id": 42,
+          "seq": 1,
+          "recorded_at": "2026-12-28T15:00:00+00:00",
+          "accepted_attempt_id": "44444444-4444-4444-8444-444444444444",
+          "idempotent_replay": false,
+          "prev_checkpoint_id": null,
+          "assessment": {
+            "assessor": "none",
+            "status": "not_requested",
+            "automatic_replay": false
+          }
+        }
+      }
+    },
+    {
+      "name": "scores-off-full",
+      "arguments": {
+        "response_mode": "full"
+      },
+      "expected": "recorded",
+      "response": {
+        "success": true,
+        "tool": "sync_state",
+        "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+        "assessor": "none",
+        "prediction_id": "55555555-5555-4555-8555-555555555555",
+        "checkpoint": {
+          "schema": "checkpoint.acceptance.v1",
+          "status": "accepted",
+          "acceptance_retry_idempotent": true,
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "event_id": "11111111-1111-4111-8111-111111111111",
+          "identity_id": 42,
+          "seq": 1,
+          "recorded_at": "2026-12-28T15:00:00+00:00",
+          "accepted_attempt_id": "44444444-4444-4444-8444-444444444444",
+          "idempotent_replay": false,
+          "prev_checkpoint_id": null,
+          "assessment": {
+            "assessor": "none",
+            "status": "not_requested",
+            "automatic_replay": false
+          }
+        },
+        "raw_governance": {
+          "success": true,
+          "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+          "assessor": "none",
+          "prediction_id": "55555555-5555-4555-8555-555555555555",
+          "checkpoint": {
+            "schema": "checkpoint.acceptance.v1",
+            "status": "accepted",
+            "acceptance_retry_idempotent": true,
+            "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+            "event_id": "11111111-1111-4111-8111-111111111111",
+            "identity_id": 42,
+            "seq": 1,
+            "recorded_at": "2026-12-28T15:00:00+00:00",
+            "accepted_attempt_id": "44444444-4444-4444-8444-444444444444",
+            "idempotent_replay": false,
+            "prev_checkpoint_id": null,
+            "assessment": {
+              "assessor": "none",
+              "status": "not_requested",
+              "automatic_replay": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "idempotent-replay-receipt",
+      "arguments": {
+        "response_mode": "receipt"
+      },
+      "expected": "recorded",
+      "response": {
+        "success": true,
+        "tool": "sync_state",
+        "schema": "sync_state.receipt.v1",
+        "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+        "checkpoint": {
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "seq": 1,
+          "status": "accepted",
+          "idempotent_replay": true
+        }
+      }
+    },
+    {
+      "name": "idempotent-replay-full",
+      "arguments": {
+        "response_mode": "full"
+      },
+      "expected": "recorded",
+      "response": {
+        "success": true,
+        "tool": "sync_state",
+        "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+        "checkpoint": {
+          "schema": "checkpoint.acceptance.v1",
+          "status": "accepted",
+          "acceptance_retry_idempotent": true,
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "event_id": "11111111-1111-4111-8111-111111111111",
+          "identity_id": 42,
+          "seq": 1,
+          "recorded_at": "2026-12-28T15:00:00+00:00",
+          "accepted_attempt_id": "44444444-4444-4444-8444-444444444444",
+          "idempotent_replay": true,
+          "prev_checkpoint_id": null,
+          "assessment": {
+            "assessor": "eisv",
+            "status": "not_repeated",
+            "automatic_replay": false
+          }
+        },
+        "assessment_repeated": false,
+        "raw_governance": {
+          "success": true,
+          "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+          "checkpoint": {
+            "schema": "checkpoint.acceptance.v1",
+            "status": "accepted",
+            "acceptance_retry_idempotent": true,
+            "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+            "event_id": "11111111-1111-4111-8111-111111111111",
+            "identity_id": 42,
+            "seq": 1,
+            "recorded_at": "2026-12-28T15:00:00+00:00",
+            "accepted_attempt_id": "44444444-4444-4444-8444-444444444444",
+            "idempotent_replay": true,
+            "prev_checkpoint_id": null,
+            "assessment": {
+              "assessor": "eisv",
+              "status": "not_repeated",
+              "automatic_replay": false
+            }
+          },
+          "assessment_repeated": false
+        }
+      }
+    },
+    {
+      "name": "scores-off-followup-failed",
+      "arguments": {
+        "response_mode": "receipt"
+      },
+      "expected": "error",
+      "response": {
+        "success": false,
+        "tool": "sync_state",
+        "schema": "sync_state.receipt.v1",
+        "next_action": "Keep this checkpoint acknowledgement as evidence; no new assessment or policy decision is supplied.",
+        "assessor": "none",
+        "checkpoint": {
+          "checkpoint_id": "11111111-1111-4111-8111-111111111111",
+          "seq": 1,
+          "status": "accepted"
+        },
+        "error": "Follow-up activity accounting failed after checkpoint acceptance.",
+        "error_code": "CHECKPOINT_FOLLOWUP_FAILED"
+      }
+    }
+  ]
+}

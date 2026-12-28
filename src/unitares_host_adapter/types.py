@@ -23,9 +23,11 @@ class Verdict:
 
 @dataclass(frozen=True)
 class CheckpointRecorded:
-    """A check-in the server recorded without assessing it (``assessor: "none"``).
+    """A check-in the server accepted without returning a new assessment.
 
-    The recording succeeded and no policy decision exists, so there is no
+    Returned when the server runs without an assessor (``assessor: "none"``) or
+    acknowledges an idempotent replay (``checkpoint.idempotent_replay: True``).
+    The recording succeeded and no new policy decision exists, so there is no
     ``action`` and no ``blocks``: reading either as "proceed" would report an
     approval nobody gave.
     """
