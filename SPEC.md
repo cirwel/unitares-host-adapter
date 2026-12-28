@@ -63,6 +63,19 @@ The host refuses a tool call when UNITARES returns a blocking verdict.
 
 Bindings MAY implement a subset, declared according to the host hooks they support. Gated and ambient calls each submit a check-in; they are not read-only state inspections. The current Hermes binding is fail-open on server or transport errors, while typed `AGENT_PAUSED` refusals remain blocking.
 
+## Score-optional check-in contract
+
+A UNITARES server may run without a check-in assessor (`UNITARES_CHECKIN_ASSESSOR=none` or `check_in_scores = false`), or acknowledge a previously accepted checkpoint on an idempotent replay (`checkpoint.idempotent_replay: true`). In either case the checkpoint is recorded, and no new policy decision or score is produced.
+
+Adapters and host bindings MUST preserve that distinction:
+
+| Server reply / fault | Core adapter result | Host binding / proxy posture |
+|---|---|---|
+| Assessed reply (`proceed`, `guide`, `pause`, `reject`, or typed `AGENT_PAUSED`) | `Verdict` | Normal mode-to-verdict mapping above |
+| Accepted unassessed receipt (`success: true`, no `error`, no policy action or `AGENT_PAUSED`, `checkpoint.status == "accepted"`, and either `assessor == "none"` or `checkpoint.idempotent_replay == true`) | `CheckpointRecorded` (no `action`, no `blocks`, no synthesized neutral score) | Counts as a successful turn check-in (never opens Hermes's session circuit); opt-in `gate`, `annotate`, and proxy `enforce` allow/forward and disclose once per cause |
+| Missing/null assessment without `assessor: "none"` or `idempotent_replay: true`, or unconfirmed checkpoint | Raises `ValueError` (never fabricates `proceed`) | Fail-open: Hermes continues the turn, logs a warning, resets on next success, and opens a per-session circuit after 3 consecutive failures; the proxy forwards the request |
+| Server/transport error (including `CHECKPOINT_FOLLOWUP_FAILED`) or timeout | Raises error / `TimeoutError` | Fail-open: Hermes bounds synchronous hooks with a wall-clock timeout and per-session circuit (cleared on finalize/reset); the proxy bounds check-in waits (`checkin_timeout`) and forwards on error or timeout |
+
 ## Binding responsibilities
 
 A host binding is the glue between UNITARES delivery modes and a specific host's hook taxonomy. Each binding must:

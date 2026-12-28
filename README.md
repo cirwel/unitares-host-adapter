@@ -29,7 +29,7 @@ The catalog page renders the README from its pinned commit. Editing this reposit
 
 You need **Hermes Agent 0.21.0 or later** and a reachable UNITARES Streamable HTTP MCP server. The plugin does not start a server for you. If you need one, follow the [UNITARES install](https://github.com/cirwel/unitares#install) (`uvx unitares` on your own machine, or Docker); its default local endpoint is `http://127.0.0.1:8767/mcp/`.
 
-**With `uvx unitares`, turn on check-in scores first.** That install records check-ins without scoring them, and catalog version 0.3.3 mistakes the reply for a failure: it stops reporting after three turns. Set `check_in_scores = true` in the server's `settings.toml` (`uvx unitares status` shows where it is), then run `uvx unitares stop` and `uvx unitares`. The code on `master` does not need this.
+**Catalog version 0.3.3 requires check-in scoring enabled on the server.** On any server where check-in scores are turned off (`check_in_scores = false` in `uvx unitares`'s `settings.toml`, or `UNITARES_CHECKIN_ASSESSOR=none` such as `docker-compose.core.yml`), version 0.3.3 mistakes the unassessed reply for a failure and stops reporting after three turns. Keep `check_in_scores = true` (the current `uvx unitares` default) when running 0.3.3, or install from `master` where unassessed receipts are treated as successful check-ins.
 
 Install the reviewed version from the catalog UI or CLI:
 
@@ -111,7 +111,7 @@ Check `hermes plugins list` and warnings in your active profile's `logs/` direct
 | No identity or check-ins | Complete a turn, check the URL and server availability, and inspect hook warnings. Confirm the dashboard is connected to the same server. |
 | HTTP 421 / refused Host | Add the hostname and port used in the client URL to the **server's** `UNITARES_MCP_ALLOWED_HOSTS`, then restart the server. Version 0.3.2 names this setting in its warning; older catalog pins may only log an exception type. |
 | Authentication failure | Set `UNITARES_BEARER` to a token accepted by your server and restart Hermes. |
-| Reports stop after three turns with `uvx unitares` | Version 0.3.3 needs `check_in_scores = true` on that server. See [Install and enable](#install-and-enable). |
+| Reports stop after three turns when check-in scores are off | Version 0.3.3 needs `check_in_scores = true` (`UNITARES_CHECKIN_ASSESSOR=eisv`). Update to `master` or enable scores; see [Install and enable](#install-and-enable). |
 | Hook warnings followed by silence | Three consecutive failures open the session's circuit breaker. Fix the cause, then reset the session or restart Hermes. |
 | Public tool contract incompatibility | The server must advertise `sync_state` and either `onboard` or `start_session`. Check the server version and advertised tool configuration. |
 | No lineage or numeric turn observations | Check the installed version. The reviewed 0.3.3 plugin does not implement the 0.4.0a1 candidate features. |

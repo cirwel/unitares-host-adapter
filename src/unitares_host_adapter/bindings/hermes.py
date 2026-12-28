@@ -226,17 +226,24 @@ class _PerCallStreamableHTTPTransport:
 def _run(awaitable: Any) -> Any:
     """Resolve an awaitable from Hermes's synchronous hook surface.
 
-    If no loop is running, use ``asyncio.run``. If a future Hermes call site
-    invokes hooks from inside an active loop, run the coroutine in a helper
-    thread with its own loop so the hook still returns a concrete value.
+    Always runs inside a helper thread with its own event loop bounded by both
+    cooperative ``asyncio.wait_for`` cancellation and a wall-clock
+    ``done.wait(timeout=_HOOK_TIMEOUT_SECONDS)``. That guarantees a stalled
+    server, shielded transport cleanup, or blocking executor call cannot hold a
+    Hermes turn past the hook timeout on either the direct or nested-loop path.
     """
     if not inspect_awaitable(awaitable):
         return awaitable
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(awaitable)
+    timeout = _HOOK_TIMEOUT_SECONDS
+
+    async def _bounded() -> Any:
+        try:
+            return await asyncio.wait_for(awaitable, timeout=timeout)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"UNITARES Hermes hook did not complete within {timeout:.0f}s"
+            ) from exc
 
     outcome: dict[str, Any] = {}
     failure: dict[str, BaseException] = {}
@@ -244,7 +251,7 @@ def _run(awaitable: Any) -> Any:
 
     def _runner() -> None:
         try:
-            outcome["value"] = asyncio.run(awaitable)
+            outcome["value"] = asyncio.run(_bounded())
         except BaseException as exc:  # pragma: no cover - re-raised below
             failure["exc"] = exc
         finally:
@@ -252,10 +259,9 @@ def _run(awaitable: Any) -> Any:
 
     thread = threading.Thread(target=_runner, name="unitares-hermes-hook-await", daemon=True)
     thread.start()
-    if not done.wait(timeout=_HOOK_TIMEOUT_SECONDS):
+    if not done.wait(timeout=timeout):
         raise TimeoutError(
-            "UNITARES Hermes hook did not complete within "
-            f"{_HOOK_TIMEOUT_SECONDS:.0f}s"
+            f"UNITARES Hermes hook did not complete within {timeout:.0f}s"
         )
     if "exc" in failure:
         raise failure["exc"]
