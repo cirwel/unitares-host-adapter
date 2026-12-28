@@ -81,11 +81,13 @@ class GovernanceProxy:
         *,
         mode: str = "observe",
         session_label: str = "openai-proxy",
+        checkin_timeout: float = 30.0,
     ) -> None:
         self.adapter = adapter
         self.upstream = upstream
         self.mode = mode
         self.session_label = session_label
+        self.checkin_timeout = checkin_timeout
         self._started = False
         self._degraded = False  # governance unreachable; keep forwarding
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -120,7 +122,9 @@ class GovernanceProxy:
                     break
                 body, fut = job
                 try:
-                    result = await self._do_checkin(body)
+                    result = await asyncio.wait_for(
+                        self._do_checkin(body), timeout=self.checkin_timeout
+                    )
                 except Exception:
                     result = None  # fail-open
                 if fut is not None and not fut.done():
@@ -139,7 +143,14 @@ class GovernanceProxy:
         )
         if isinstance(verdict, CheckpointRecorded):
             if self.mode == "enforce":
-                self.adapter.disclose_unassessed("enforce mode", "every request is forwarded")
+                if verdict.is_replay:
+                    self.adapter.disclose_unassessed(
+                        "enforce mode", "every request is forwarded", is_replay=True
+                    )
+                else:
+                    self.adapter.disclose_unassessed(
+                        "enforce mode", "every request is forwarded"
+                    )
             return None
         if self.mode == "enforce" and verdict.blocks:
             return verdict.message or "UNITARES governance blocked this request."
@@ -153,7 +164,7 @@ class GovernanceProxy:
         fut: asyncio.Future = asyncio.get_event_loop().create_future()
         await self._queue.put((body, fut))
         try:
-            return await fut
+            return await asyncio.wait_for(fut, timeout=self.checkin_timeout)
         except Exception:
             return None
 

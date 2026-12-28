@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,8 +42,10 @@ class ScriptedTransport:
         sync_handler: Callable[[int, dict[str, Any]], Any],
         *,
         onboard_counter: list[int] | None = None,
+        onboard_handler: Callable[[int, dict[str, Any]], Any] | None = None,
     ) -> None:
         self._sync_handler = sync_handler
+        self._onboard_handler = onboard_handler
         self._onboard_counter = onboard_counter if onboard_counter is not None else [0]
         self.onboards: list[dict[str, Any]] = []
         self.checkins: list[dict[str, Any]] = []
@@ -56,6 +59,11 @@ class ScriptedTransport:
             self._onboard_counter[0] += 1
             idx = self._onboard_counter[0]
             self.onboards.append(dict(arguments))
+            if self._onboard_handler is not None:
+                res = self._onboard_handler(idx, arguments)
+                if asyncio.iscoroutine(res):
+                    return await res
+                return res
             return {
                 "success": True,
                 "client_session_id": f"csid-{idx}",
@@ -74,7 +82,7 @@ class ScriptedTransport:
 
 
 # ---------------------------------------------------------------------------
-# 1. Live Core envelope fixture parity
+# 1. Live Core envelope fixture parity & defensive hardening
 # ---------------------------------------------------------------------------
 
 
@@ -107,20 +115,66 @@ async def test_core_score_optional_fixtures_parse_as_specified(case: dict[str, A
 
 
 @pytest.mark.asyncio
-async def test_idempotent_replay_is_recorded_without_fabricating_proceed(caplog) -> None:
-    """Accepted idempotent replays on an EISV server return CheckpointRecorded."""
+async def test_idempotent_replay_discloses_replay_separately_from_no_assessor(caplog) -> None:
+    """Replay disclosure names replay and does not silence a later no-assessor warning."""
     replay = FIXTURE_BY_NAME["idempotent-replay-receipt"]["response"]
-    adapter = UnitaresAdapter(ScriptedTransport(lambda _n, _args: replay))
+    unassessed = FIXTURE_BY_NAME["scores-off-receipt"]["response"]
+    replies = iter([replay, replay, unassessed, unassessed])
+    adapter = UnitaresAdapter(ScriptedTransport(lambda _n, _args: next(replies)))
     await adapter.on_session_start("replay-session")
 
-    result = await adapter.checkin("work", response_mode="receipt")
-    assert isinstance(result, CheckpointRecorded)
-    assert result.checkpoint["idempotent_replay"] is True
-    assert not hasattr(result, "action")
-    assert await adapter.gate("Read", {}) is None
-    assert (await adapter.annotate("Read", {}, "body")).render() == "body"
-    assert "tool gate has no effect" in caplog.text
-    assert "ambient mode has no effect" in caplog.text
+    with caplog.at_level("WARNING", logger="unitares_host_adapter.core"):
+        assert await adapter.gate("Read", {}) is None
+        assert (await adapter.annotate("Read", {}, "body")).render() == "body"
+        assert await adapter.gate("Read", {}) is None
+        assert (await adapter.annotate("Read", {}, "body")).render() == "body"
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 4
+    assert "replayed a prior accepted checkpoint" in messages[0]
+    assert "replayed a prior accepted checkpoint" in messages[1]
+    assert "records check-ins without assessing them" in messages[2]
+    assert "records check-ins without assessing them" in messages[3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "inconsistent",
+    [
+        {
+            "success": True,
+            "action": "pause",
+            "reason": "risk pause",
+            "checkpoint": {"checkpoint_id": "c1", "status": "accepted", "idempotent_replay": True},
+        },
+        {
+            "success": True,
+            "error_code": "AGENT_PAUSED",
+            "checkpoint": {"checkpoint_id": "c1", "status": "accepted", "idempotent_replay": True},
+        },
+        {
+            "success": True,
+            "assessor": "none",
+            "action": "reject",
+            "reason": "explicit reject",
+            "checkpoint": {"checkpoint_id": "c1", "status": "accepted"},
+        },
+        {
+            "success": True,
+            "assessor": "eisv",
+            "decision": {"action": "pause", "reason": "paused"},
+            "checkpoint": {"checkpoint_id": "c1", "status": "accepted", "idempotent_replay": True},
+        },
+    ],
+)
+async def test_inconsistent_replay_or_unassessed_reply_with_block_still_blocks(
+    inconsistent: dict[str, Any],
+) -> None:
+    """Any reply carrying a blocking policy action or AGENT_PAUSED cannot slip past gate."""
+    adapter = UnitaresAdapter(ScriptedTransport(lambda _n, _args: inconsistent))
+    await adapter.on_session_start("defensive")
+    directive = await adapter.gate("Bash", {"cmd": "rm -rf /"})
+    assert directive is not None and directive.as_dict()["action"] == "block"
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +186,7 @@ async def test_idempotent_replay_is_recorded_without_fabricating_proceed(caplog)
     "regime, expected_attempts, expected_circuit_open",
     [
         ("scores_on", 5, False),
+        ("scores_on_pause", 5, False),
         ("scores_off_receipt", 5, False),
         ("scores_off_full", 5, False),
         ("idempotent_replay", 5, False),
@@ -153,6 +208,15 @@ def test_hermes_five_turn_matrix(
     def _handler(_n: int, _args: dict[str, Any]) -> Any:
         if regime == "scores_on":
             return FIXTURE_BY_NAME["scores-on-receipt-proceed"]["response"]
+        if regime == "scores_on_pause":
+            return {
+                "success": True,
+                "tool": "sync_state",
+                "schema": "sync_state.receipt.v1",
+                "action": "pause",
+                "reason": "Risk crossed pause threshold.",
+                "checkpoint": {"checkpoint_id": "cp-p", "seq": 1, "status": "accepted"},
+            }
         if regime == "scores_off_receipt":
             return FIXTURE_BY_NAME["scores-off-receipt"]["response"]
         if regime == "scores_off_full":
@@ -190,32 +254,68 @@ def test_hermes_five_turn_matrix(
         session_lookup=lambda _sid: None,
     )
 
+    t0 = time.monotonic()
     for turn in range(5):
         assert ctx.hooks["pre_llm_call"](session_id="s-matrix", model="m", platform="cli") is None
         assert (
             ctx.hooks["post_llm_call"](session_id="s-matrix", assistant_response=f"turn-{turn}")
             is None
         )
+    elapsed = time.monotonic() - t0
+    if regime == "timeout":
+        # Three 50ms timeouts must return well before even one 5s sleep could finish.
+        assert elapsed < 1.0, f"timeout hook took {elapsed:.2f}s"
 
     assert len(transport.checkins) == expected_attempts
-    # Even when the circuit opens (or when scores are off), gate and ambient fail open.
-    assert ctx.hooks["pre_tool_call"](session_id="s-matrix", tool_name="Read", args={}) is None
-    assert (
-        ctx.hooks["transform_tool_result"](
-            session_id="s-matrix", tool_name="Read", args={}, result="ok"
-        )
-        == "ok"
+
+    gate_result = ctx.hooks["pre_tool_call"](session_id="s-matrix", tool_name="Read", args={})
+    if regime == "scores_on_pause":
+        assert gate_result is not None and gate_result["action"] == "block"
+    else:
+        assert gate_result is None
+
+    ambient_result = ctx.hooks["transform_tool_result"](
+        session_id="s-matrix", tool_name="Read", args={}, result="ok"
     )
+    if regime == "scores_on_pause":
+        assert "[UNITARES]" in ambient_result
+    else:
+        assert ambient_result == "ok"
+
     if expected_circuit_open:
-        # Circuit stays open: no extra check-in after 3 consecutive failures.
         assert len(transport.checkins) == 3
     else:
         assert len(transport.checkins) == 7  # 5 turns + gate + annotate
 
 
+def test_hermes_timeout_bounds_cancellation_resistant_stall_on_no_loop_path(monkeypatch) -> None:
+    """Even a cancellation-resistant or blocking coroutine cannot hold a turn past timeout."""
+    monkeypatch.setattr(hermes_mod, "_HOOK_TIMEOUT_SECONDS", 0.05)
+
+    def _blocking_handler(_n: int, _args: dict[str, Any]) -> Any:
+        async def _uncancellable() -> dict[str, Any]:
+            try:
+                await asyncio.sleep(2.0)
+            except asyncio.CancelledError:
+                time.sleep(0.5)  # simulates shielded/blocking cleanup
+            return {"success": True, "action": "proceed"}
+
+        return _uncancellable()
+
+    transport = ScriptedTransport(_blocking_handler)
+    ctx = FakeCtx()
+    register(ctx, adapter=UnitaresAdapter(transport), session_lookup=lambda _sid: None)
+
+    ctx.hooks["pre_llm_call"](session_id="blocking-sync", model="m", platform="cli")
+    t0 = time.monotonic()
+    assert ctx.hooks["post_llm_call"](session_id="blocking-sync", assistant_response="t0") is None
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.35, f"no-loop hook waited {elapsed:.2f}s past 50ms timeout"
+
+
 @pytest.mark.asyncio
 async def test_hermes_timeout_bounds_active_event_loop_path(monkeypatch) -> None:
-    """Timeout fails open when Hermes invokes a hook inside an already-running loop."""
+    """Timeout fails open promptly when Hermes invokes a hook inside an already-running loop."""
     monkeypatch.setattr(hermes_mod, "_HOOK_TIMEOUT_SECONDS", 0.05)
 
     def _stall_handler(_n: int, _args: dict[str, Any]) -> Any:
@@ -230,26 +330,29 @@ async def test_hermes_timeout_bounds_active_event_loop_path(monkeypatch) -> None
     register(ctx, adapter=UnitaresAdapter(transport), session_lookup=lambda _sid: None)
 
     ctx.hooks["pre_llm_call"](session_id="nested-loop", model="m", platform="cli")
+    t0 = time.monotonic()
     for turn in range(4):
         assert (
             ctx.hooks["post_llm_call"](session_id="nested-loop", assistant_response=f"t-{turn}")
             is None
         )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"active-loop hooks took {elapsed:.2f}s"
     assert len(transport.checkins) == 3
 
 
 @pytest.mark.parametrize("fault", ["null", "error", "timeout"])
-def test_hermes_recovers_from_transient_faults_and_completes_five_turns(
+def test_hermes_recovers_from_four_interleaved_faults_proving_counter_reset(
     monkeypatch,
     tmp_path: Path,
     fault: str,
 ) -> None:
-    """Transient null/error/timeout faults never open the circuit once scores-off resumes."""
+    """4 non-consecutive faults (> 3-failure limit) prove success resets the failure counter."""
     monkeypatch.setattr(hermes_mod, "_HOOK_TIMEOUT_SECONDS", 0.05)
     unassessed = FIXTURE_BY_NAME["scores-off-receipt"]["response"]
 
     def _handler(call_no: int, _args: dict[str, Any]) -> Any:
-        if call_no in (1, 3):
+        if call_no in (1, 3, 5, 7):
             if fault == "null":
                 return {"success": True, "assessment": None}
             if fault == "error":
@@ -270,20 +373,21 @@ def test_hermes_recovers_from_transient_faults_and_completes_five_turns(
         session_lookup=lambda _sid: None,
     )
 
-    for turn in range(5):
+    for turn in range(8):
         ctx.hooks["pre_llm_call"](session_id="transient", model="m", platform="cli")
         ctx.hooks["post_llm_call"](session_id="transient", assistant_response=f"t-{turn}")
 
-    assert len(transport.checkins) == 5
+    # All 8 turns attempted: without success-based counter reset, turn 6 would open the circuit.
+    assert len(transport.checkins) == 8
 
 
 # ---------------------------------------------------------------------------
-# 3. Session restarts, circuit reset, and lineage handoff under scores_off
+# 3. Session restarts, circuit reset, and compaction lineage under scores_off
 # ---------------------------------------------------------------------------
 
 
-def test_hermes_session_restart_and_lineage_handoff_under_scores_off(tmp_path: Path) -> None:
-    """Finalize/reset + process restart preserves lineage and keeps recording 5/5 turns."""
+def test_hermes_session_restart_and_compaction_handoff_under_scores_off(tmp_path: Path) -> None:
+    """Finalize + process restart preserves explicit lineage; compression sets compaction & retires parent."""
     unassessed = FIXTURE_BY_NAME["scores-off-receipt"]["response"]
     links_path = tmp_path / "sessions.json"
     onboard_counter = [0]
@@ -310,13 +414,21 @@ def test_hermes_session_restart_and_lineage_handoff_under_scores_off(tmp_path: P
     assert len(transports[0].checkins) == 5
     assert transports[0].releases == 1
 
-    # Process 2 (fresh SessionLinks instance reading disk): resume same session id.
+    # Process 2 (fresh SessionLinks instance reading disk): resume same session id, then compact.
+    def _lookup(sid: str) -> dict[str, Any] | None:
+        if sid == "hermes-sess-2":
+            return {
+                "parent_session_id": "hermes-sess-1",
+                "parent_end_reason": "compression",
+            }
+        return None
+
     ctx2 = FakeCtx()
     register(
         ctx2,
         adapter_factory=_factory,
         session_links=SessionLinks(links_path),
-        session_lookup=lambda _sid: None,
+        session_lookup=_lookup,
     )
     for turn in range(5):
         ctx2.hooks["pre_llm_call"](session_id="hermes-sess-1", model="glm-5", platform="cli")
@@ -326,7 +438,7 @@ def test_hermes_session_restart_and_lineage_handoff_under_scores_off(tmp_path: P
     assert transports[1].onboards[0]["spawn_reason"] == "explicit"
     assert len(transports[1].checkins) == 5
 
-    # Compaction child session under scores_off inherits lineage and retires parent cleanly.
+    # Compaction child session inherits compaction lineage and retires parent presence.
     ctx2.hooks["pre_llm_call"](
         session_id="hermes-sess-2",
         parent_session_id="hermes-sess-1",
@@ -336,23 +448,40 @@ def test_hermes_session_restart_and_lineage_handoff_under_scores_off(tmp_path: P
     ctx2.hooks["post_llm_call"](session_id="hermes-sess-2", assistant_response="child-turn")
     assert len(transports) == 3
     assert transports[2].onboards[0]["parent_agent_id"] == "00000000-0000-4000-8000-000000000002"
+    assert transports[2].onboards[0]["spawn_reason"] == "compaction"
+    assert transports[1].releases == 1
     assert len(transports[2].checkins) == 1
 
 
-def test_hermes_session_reset_clears_open_circuit_for_recovery(monkeypatch, tmp_path: Path) -> None:
-    """After 3 faults open a session's circuit, reset allows the restarted session to record."""
+def test_hermes_session_reset_clears_open_circuit_and_handles_onboard_stall(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Reset clears an open circuit; a stalled start_session on restart fails open cleanly."""
     monkeypatch.setattr(hermes_mod, "_HOOK_TIMEOUT_SECONDS", 0.05)
     unassessed = FIXTURE_BY_NAME["scores-off-receipt"]["response"]
-    phase = {"broken": True}
+    phase = {"mode": "checkin_error"}
     transports: list[ScriptedTransport] = []
 
     def _factory() -> UnitaresAdapter:
+        def _onboard(_idx: int, _args: dict[str, Any]) -> Any:
+            if phase["mode"] == "onboard_timeout":
+                async def _stall() -> dict[str, Any]:
+                    await asyncio.sleep(5.0)
+                    return {}
+
+                return _stall()
+            return {
+                "success": True,
+                "client_session_id": f"csid-{len(transports)}",
+                "agent_uuid": f"00000000-0000-4000-8000-{len(transports):012d}",
+            }
+
         def _handler(_n: int, _args: dict[str, Any]) -> Any:
-            if phase["broken"]:
+            if phase["mode"] == "checkin_error":
                 raise RuntimeError("server restarting")
             return unassessed
 
-        t = ScriptedTransport(_handler)
+        t = ScriptedTransport(_handler, onboard_handler=_onboard)
         transports.append(t)
         return UnitaresAdapter(t)
 
@@ -368,23 +497,30 @@ def test_hermes_session_reset_clears_open_circuit_for_recovery(monkeypatch, tmp_
         ctx.hooks["post_llm_call"](session_id="recoverable", assistant_response=f"fail-{turn}")
     assert len(transports[0].checkins) == 3  # circuit opened
 
+    # Restart during an onboard timeout: fails open within timeout bound.
     ctx.hooks["on_session_reset"](session_id="recoverable")
-    phase["broken"] = False
+    phase["mode"] = "onboard_timeout"
+    t0 = time.monotonic()
+    assert ctx.hooks["pre_llm_call"](session_id="recoverable", model="m", platform="cli") is None
+    assert time.monotonic() - t0 < 0.5
+
+    # Recover once server is healthy under scores_off: 5/5 turns succeed.
+    ctx.hooks["on_session_reset"](session_id="recoverable")
+    phase["mode"] = "scores_off"
     for turn in range(5):
         ctx.hooks["pre_llm_call"](session_id="recoverable", model="m", platform="cli")
         ctx.hooks["post_llm_call"](session_id="recoverable", assistant_response=f"ok-{turn}")
-    assert len(transports) == 2
-    assert len(transports[1].checkins) == 5
+    assert len(transports[-1].checkins) == 5
 
 
 # ---------------------------------------------------------------------------
-# 4. OpenAI proxy conformance across all 5 regimes
+# 4. OpenAI proxy conformance across all 5 regimes (including real timeout & pause)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "regime",
-    ["scores_on", "scores_off", "idempotent_replay", "null", "error", "timeout"],
+    ["scores_on", "scores_on_pause", "scores_off", "idempotent_replay", "null", "error", "timeout"],
 )
 @pytest.mark.parametrize("mode", ["observe", "enforce"])
 def test_openai_proxy_score_optional_conformance(regime: str, mode: str, caplog) -> None:
@@ -396,6 +532,15 @@ def test_openai_proxy_score_optional_conformance(regime: str, mode: str, caplog)
     def _handler(_n: int, _args: dict[str, Any]) -> Any:
         if regime == "scores_on":
             return FIXTURE_BY_NAME["scores-on-receipt-proceed"]["response"]
+        if regime == "scores_on_pause":
+            return {
+                "success": True,
+                "tool": "sync_state",
+                "schema": "sync_state.receipt.v1",
+                "action": "pause",
+                "reason": "Paused by policy",
+                "checkpoint": {"checkpoint_id": "cp-p", "seq": 1, "status": "accepted"},
+            }
         if regime == "scores_off":
             return FIXTURE_BY_NAME["scores-off-receipt"]["response"]
         if regime == "idempotent_replay":
@@ -405,7 +550,11 @@ def test_openai_proxy_score_optional_conformance(regime: str, mode: str, caplog)
         if regime == "error":
             raise RuntimeError("assessor unavailable")
         if regime == "timeout":
-            raise TimeoutError("assessor timed out")
+            async def _stall() -> dict[str, Any]:
+                await asyncio.sleep(5.0)
+                return {}
+
+            return _stall()
         raise AssertionError(regime)
 
     transport = ScriptedTransport(_handler)
@@ -420,15 +569,33 @@ def test_openai_proxy_score_optional_conformance(regime: str, mode: str, caplog)
         base_url="http://upstream.test",
         transport=httpx.MockTransport(_upstream),
     )
-    app = build_app(GovernanceProxy(adapter, upstream, mode=mode))
+    app = build_app(
+        GovernanceProxy(adapter, upstream, mode=mode, checkin_timeout=0.05)
+    )
     body = {"model": "qwen", "messages": [{"role": "user", "content": "hi"}]}
 
-    with TestClient(app) as client:
-        for _ in range(3):
-            resp = client.post("/v1/chat/completions", json=body)
-            assert resp.status_code == 200
-            assert resp.json()["choices"][0]["message"]["content"] == "ok"
+    t0 = time.monotonic()
+    with caplog.at_level("WARNING", logger="unitares_host_adapter.core"):
+        with TestClient(app) as client:
+            for _ in range(3):
+                resp = client.post("/v1/chat/completions", json=body)
+                assert resp.status_code == 200
+                content = resp.json()["choices"][0]["message"]["content"]
+                if mode == "enforce" and regime == "scores_on_pause":
+                    assert "[UNITARES] Paused by policy" == content
+                else:
+                    assert content == "ok"
+    elapsed = time.monotonic() - t0
 
-    assert len(forwarded) == 3
-    if mode == "enforce" and regime in ("scores_off", "idempotent_replay"):
-        assert "enforce mode has no effect" in caplog.text
+    if regime == "timeout":
+        assert elapsed < 1.5, f"proxy timeout took {elapsed:.2f}s"
+
+    if mode == "enforce" and regime == "scores_on_pause":
+        assert forwarded == []
+    else:
+        assert len(forwarded) == 3
+
+    if mode == "enforce" and regime == "scores_off":
+        assert "records check-ins without assessing them" in caplog.text
+    if mode == "enforce" and regime == "idempotent_replay":
+        assert "replayed a prior accepted checkpoint" in caplog.text

@@ -35,6 +35,10 @@ class CheckpointRecorded:
     checkpoint: dict[str, Any]
     raw: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def is_replay(self) -> bool:
+        return self.checkpoint.get("idempotent_replay") is True and self.raw.get("assessor") != "none"
+
 
 @dataclass(frozen=True)
 class BlockDirective:

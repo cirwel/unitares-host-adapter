@@ -253,8 +253,11 @@ class UnitaresAdapter:
                 "response_mode": "minimal",
             }),
         )
-        if self._recorded_from_raw(raw):
-            self.disclose_unassessed("tool gate", "every tool call is allowed")
+        recorded = self._recorded_from_raw(raw)
+        if recorded is not None:
+            self.disclose_unassessed(
+                "tool gate", "every tool call is allowed", is_replay=recorded.is_replay
+            )
             return None
         verdict = self._verdict_from_raw(raw)
         if verdict.blocks:
@@ -285,8 +288,11 @@ class UnitaresAdapter:
                 **_mode_args(response_mode),
             }),
         )
-        if self._recorded_from_raw(raw):
-            self.disclose_unassessed("ambient mode", "tool results are not annotated")
+        recorded = self._recorded_from_raw(raw)
+        if recorded is not None:
+            self.disclose_unassessed(
+                "ambient mode", "tool results are not annotated", is_replay=recorded.is_replay
+            )
             return AnnotatedResult(result=result, annotation="")
         verdict = self._verdict_from_raw(raw)
         annotation = _format_ambient(verdict)
@@ -326,15 +332,29 @@ class UnitaresAdapter:
             self._bind(arguments),
         )
 
-    def disclose_unassessed(self, feature: str, effect: str) -> None:
-        """Warn, once per feature, that this server supplies no policy decision.
+    def disclose_unassessed(
+        self, feature: str, effect: str, *, is_replay: bool = False
+    ) -> None:
+        """Warn, once per feature and cause, that no policy decision was supplied.
 
         Without it, a gate that never blocks looks the same as one that
-        approved every call.
+        approved every call. Replay and no-assessor disclosures are tracked
+        separately so a replayed check-in does not mislabel an assessed server
+        or silence a later no-assessor warning.
         """
-        if feature in self._unassessed_disclosed:
+        cause = "replay" if is_replay else "unassessed"
+        key = f"{cause}:{feature}"
+        if key in self._unassessed_disclosed:
             return
-        self._unassessed_disclosed.add(feature)
+        self._unassessed_disclosed.add(key)
+        if is_replay:
+            _LOGGER.warning(
+                "UNITARES %s had no new assessment: this check-in replayed a "
+                "prior accepted checkpoint, so %s.",
+                feature,
+                effect,
+            )
+            return
         _LOGGER.warning(
             "UNITARES %s has no effect: this server records check-ins without "
             "assessing them, so %s.",
@@ -343,19 +363,46 @@ class UnitaresAdapter:
         )
 
     @staticmethod
-    def _recorded_from_raw(raw: dict[str, Any]) -> Optional[CheckpointRecorded]:
+    def _has_policy_signal(raw: dict[str, Any]) -> bool:
+        """True when a reply carries an explicit policy action or typed pause."""
+        if raw.get("error_code") == "AGENT_PAUSED":
+            return True
+        summary = raw.get("action_summary")
+        if isinstance(summary, dict) and summary.get("action"):
+            return True
+        state = raw.get("state_summary")
+        if isinstance(state, dict) and state.get("action"):
+            return True
+        nested = raw.get("raw_governance")
+        source = nested if isinstance(nested, dict) else raw
+        decision = source.get("decision")
+        if isinstance(decision, dict) and decision.get("action"):
+            return True
+        verdict = source.get("verdict")
+        if isinstance(verdict, str) and verdict.strip():
+            return True
+        if isinstance(verdict, dict) and (
+            verdict.get("decision_action") or verdict.get("action") or verdict.get("value")
+        ):
+            return True
+        return bool(source.get("action"))
+
+    @classmethod
+    def _recorded_from_raw(cls, raw: dict[str, Any]) -> Optional[CheckpointRecorded]:
         """The receipt for an accepted check-in with no new assessment, else ``None``.
 
         Only an accepted checkpoint from a no-assessor server
         (``assessor: "none"``) or an explicit accepted idempotent replay
-        (``checkpoint.idempotent_replay: True``) counts. Any other reply
-        without a policy action stays an error so broken or unconfirmed
-        assessments are never mistaken for approval.
+        (``checkpoint.idempotent_replay: True``) counts, and only when the
+        reply carries no policy action or typed ``AGENT_PAUSED`` refusal. Any
+        other reply without a policy action stays an error so broken or
+        unconfirmed assessments are never mistaken for approval.
         """
         checkpoint = raw.get("checkpoint")
         if (
             raw.get("success") is True
             and "error" not in raw
+            and not cls._has_policy_signal(raw)
             and isinstance(checkpoint, dict)
             and checkpoint.get("status") == "accepted"
             and (

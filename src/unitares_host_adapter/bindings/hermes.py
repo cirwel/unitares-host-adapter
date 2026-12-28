@@ -226,9 +226,11 @@ class _PerCallStreamableHTTPTransport:
 def _run(awaitable: Any) -> Any:
     """Resolve an awaitable from Hermes's synchronous hook surface.
 
-    Bounds both the direct ``asyncio.run`` path and the nested-loop helper
-    thread to ``_HOOK_TIMEOUT_SECONDS`` so a hung transport or stalled server
-    fails open with ``TimeoutError`` instead of blocking a Hermes turn.
+    Always runs inside a helper thread with its own event loop bounded by both
+    cooperative ``asyncio.wait_for`` cancellation and a wall-clock
+    ``done.wait(timeout=_HOOK_TIMEOUT_SECONDS)``. That guarantees a stalled
+    server, shielded transport cleanup, or blocking executor call cannot hold a
+    Hermes turn past the hook timeout on either the direct or nested-loop path.
     """
     if not inspect_awaitable(awaitable):
         return awaitable
@@ -242,11 +244,6 @@ def _run(awaitable: Any) -> Any:
             raise TimeoutError(
                 f"UNITARES Hermes hook did not complete within {timeout:.0f}s"
             ) from exc
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(_bounded())
 
     outcome: dict[str, Any] = {}
     failure: dict[str, BaseException] = {}
