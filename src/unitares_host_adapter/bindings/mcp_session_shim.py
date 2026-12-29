@@ -1,21 +1,15 @@
 """MCP session-binding shim — injects explicit ``X-Session-ID`` for hookless MCP clients.
 
-Hookless Streamable HTTP MCP clients (such as Cursor, Windsurf, or generic IDE
-MCP integrations without ``PreToolUse`` hook engines) connect to a stateless
-UNITARES ``/mcp/`` endpoint without sending a per-process ``X-Session-ID``
-header. Under UNITARES's identity model, connection-level ``Mcp-Session-Id`` is
-not write/read proof (subagents may share a connection), whereas an explicit
-``X-Session-ID`` header from a controlling wrapper IS caller-asserted session
-proof and bypasses shared IP:UA fingerprint collapsing.
-
-This shim sits on loopback between one hookless MCP client and your UNITARES
-server:
+Use one loopback shim per independent caller against a stateless UNITARES
+``/mcp/`` endpoint. Never share an instance, fixed ID or session file across
+agents. Strict Core prefers a forwarded ``Mcp-Session-Id`` over ``X-Session-ID``.
+When both are present, the caller must supply its own onboarding
+``client_session_id`` on gated calls. The shim leaves tool arguments unchanged.
 
 - Mints a stable per-process ``X-Session-ID`` (or uses ``--session-id`` /
   ``UNITARES_SESSION_ID``, or persists one across restarts with
   ``--session-file``).
-- Injects ``X-Session-ID`` ONLY when the incoming request does not already
-  carry one, so explicit caller/subagent headers always win.
+- Adds ``X-Session-ID`` only when absent and preserves ``Mcp-Session-Id``.
 - Optionally injects ``Authorization: Bearer <UNITARES_BEARER>`` when the
   incoming request carries no ``Authorization`` header.
 - Forwards Streamable HTTP requests (``POST``, ``GET``, ``DELETE``) and
@@ -256,7 +250,11 @@ def build_app(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="uhaa-mcp-shim",
-        description="Local MCP HTTP shim that injects an explicit X-Session-ID header for hookless clients.",
+        description="Inject X-Session-ID for one caller on a stateless MCP endpoint.",
+        epilog=(
+            "Never share a shim or session ID across agents. With Mcp-Session-Id "
+            "present, pass your own client_session_id on gated calls to strict Core."
+        ),
     )
     p.add_argument(
         "--upstream",
@@ -283,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--session-file",
         type=Path,
         default=None,
-        help="Optional mode-0600 file to persist the generated X-Session-ID across restarts.",
+        help="Persist X-Session-ID in a mode-0600 file across shim restarts for the same caller only.",
     )
     return p
 

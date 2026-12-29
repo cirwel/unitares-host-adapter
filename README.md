@@ -239,21 +239,29 @@ to inspect normalized events locally without contacting a server.
 
 ### Hookless MCP clients (session-binding shim)
 
-For Streamable HTTP MCP clients that cannot run `PreToolUse` hooks to attach
-`X-Session-ID` (for example Cursor or other generic MCP editors), run the local
-session-binding shim in front of your UNITARES `/mcp/` endpoint:
+Use the shim for **one client process acting as one agent** against a stateless
+UNITARES `/mcp/` endpoint. Start a fresh shim for each owner. Never share a
+shim, a fixed session ID, or a `--session-file` across independent agents.
+For example, if Cursor routes multiple agents through one MCP endpoint, use
+direct MCP with explicit caller proof instead.
 
 ```bash
 python3 -m pip install "unitares-host-adapter[proxy] @ git+https://github.com/cirwel/unitares-host-adapter"
-UNITARES_MCP_URL=http://127.0.0.1:8767/mcp/ \
-uhaa-mcp-shim --session-file ~/.local/state/unitares/mcp-shim.session
-# listens on http://127.0.0.1:8768/mcp/ -> point your client's MCP URL here
+env -u UNITARES_SESSION_ID UNITARES_MCP_URL=http://127.0.0.1:8767/mcp/ uhaa-mcp-shim
 ```
 
-The shim injects `X-Session-ID` only when the incoming request does not already
-carry one (preserving explicit caller/subagent session headers), optionally
-adds `Authorization: Bearer $UNITARES_BEARER` when absent, and forwards
-Streamable HTTP and SSE responses without inspecting tool payloads.
+Point that client at `http://127.0.0.1:8768/mcp/`. The shim adds its own
+`X-Session-ID` only when missing, preserves `Mcp-Session-Id`, and can fill a
+missing `Authorization` header from `UNITARES_BEARER`. It forwards Streamable
+HTTP and SSE responses without inspecting or changing tool arguments.
+
+**If both session headers are present**, strict Core gives `Mcp-Session-Id`
+precedence over `X-Session-ID`. A shared connection cannot establish who is
+calling, so `record_result` can return `identity_required` even after successful
+onboarding. Keep the transport headers intact. Each caller must pass the
+`client_session_id` returned by its own `start_session(force_new=true)` as a
+tool argument on subsequent gated calls. A host that cannot pass this argument
+cannot rely on the shim alone for those calls.
 
 ### Any MCP-capable host (explicit-only fallback)
 
@@ -319,7 +327,7 @@ Supported integrations:
 | Custom Hermes binding | Opt-in tool gating, annotations, and outcome observations. |
 | OpenAI-compatible proxy | Chat-completion request reporting and optional request gating under one proxy identity. |
 | T3 Code collector (`uhaa-t3-collector`) | Passive read-only external-signal outcome collection across T3 Code providers without inline hooks. |
-| MCP session shim (`uhaa-mcp-shim`) | Per-instance `X-Session-ID` injection for hookless Streamable HTTP MCP clients. |
+| MCP session shim (`uhaa-mcp-shim`) | `X-Session-ID` injection for one caller on a stateless Streamable HTTP endpoint. |
 | Direct MCP configuration | Agent-initiated access to server tools, independent of the adapter. |
 
 Claude Code and Codex lifecycle hooks are provided by the separate [governance plugin](https://github.com/cirwel/unitares-governance-plugin). The Python package is installed from GitHub; it is not published on PyPI.
