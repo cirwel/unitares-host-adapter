@@ -1,8 +1,8 @@
 # UNITARES for Hermes
 
 **Created:** April 24, 2026
-**Last Updated:** October 30, 2026
-**Status:** Unpublished alpha candidate
+**Last Updated:** December 28, 2026
+**Status:** v0.4.0 release
 
 ---
 
@@ -20,8 +20,8 @@ Coming from the [Hermes plugin catalog](https://hermes-agent.nousresearch.com/do
 
 | Installation source | Version and behavior |
 |---|---|
-| [Catalog entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/unitares.yaml), checked 2026-10-14 | **0.3.3**, pinned to [`bf534cf`](https://github.com/cirwel/unitares-host-adapter/commit/bf534cf031593f785b6022f0edf0fc594c2aa912): session identity and fixed turn reports. |
-| This repository's `master` | **0.4.0a1**, an unpublished continuity candidate: adds lineage links, numeric turn observations, and best-effort presence release. See [candidate behavior](#continuity-candidate-040a1). |
+| [Catalog entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/unitares.yaml) | Pinned to a reviewed commit (upgrading from **0.3.3** to **0.4.0**). |
+| This repository's `master` | **0.4.0**: adds score-optional check-in receipts (`assessor: "none"` and accepted replays), wall-clock hook timeouts, lineage links, numeric turn observations, and best-effort presence release. See [what 0.4.0 sends](#what-040-adds-over-033). |
 
 The catalog page renders the README from its pinned commit. Editing this repository's README does not update that page or change what existing catalog installs run.
 
@@ -58,13 +58,13 @@ hermes plugins list
 
 The plugin name is **`unitares`**, even though the repository and Python package are named `unitares-host-adapter`. Restart your Hermes CLI process after enabling it. If you use the gateway, run `hermes gateway restart`.
 
-For deliberate testing of the unpublished candidate, `hermes plugins install cirwel/unitares-host-adapter` installs directly from the repository. This is a different source from the reviewed catalog pin; check the installed version with `hermes plugins list` before comparing behavior.
+For direct installation from the repository, `hermes plugins install cirwel/unitares-host-adapter` installs `master`. Check the installed version with `hermes plugins list` before comparing behavior.
 
 For a server on another machine or in another container, `127.0.0.1` refers to the machine/container running Hermes. Use an address Hermes can reach and configure the server's allowed hosts and authentication as described in the [MCP client guide](https://github.com/cirwel/unitares/blob/master/docs/integration/MCP_CLIENTS.md).
 
 ### Verify it is working
 
-Start a Hermes conversation and complete one assistant turn. On your UNITARES dashboard, look for an identity labelled `Hermes Agent` and check-in activity after the completed turn. In catalog version **0.3.3**, onboarding can happen on session start or lazily at the first turn. In **0.4.0a1**, it waits for the first turn so Hermes can supply lineage; merely opening a session creates no server identity. Both versions reuse the binding for later turns while that session remains active in the same process.
+Start a Hermes conversation and complete one assistant turn. On your UNITARES dashboard, look for an identity labelled `Hermes Agent` and check-in activity after the completed turn. In version **0.3.3**, onboarding can happen on session start or lazily at the first turn. In **0.4.0**, it waits for the first turn so Hermes can supply lineage; merely opening a session creates no server identity. Both versions reuse the binding for later turns while that session remains active in the same process.
 
 Installing this plugin does not add agent-callable tools or a chat command. It reports automatically; a successful install alone does not prove the server is reachable.
 
@@ -80,9 +80,9 @@ Default hooks send **no user, assistant, or tool text, tool names, arguments, or
 
 Version 0.3.3 has no persisted session-to-identity mapping or lineage declaration. A new process onboards a fresh identity even if it resumes an earlier Hermes conversation.
 
-### Continuity candidate (0.4.0a1)
+### What 0.4.0 adds over 0.3.3
 
-The code on `master` adds the following behavior. It is **not included in the current catalog pin**:
+Release **0.4.0** adds the following behavior:
 
 - **Deferred onboarding:** `on_session_start` does not mint an identity. The first turn binds the session after Hermes has supplied its parent information.
 - **Actual model attribution:** before onboarding, a nonempty model name supplied by the Hermes hook becomes UNITARES `model_type`. `Hermes Agent` remains the harness label, not the model. Missing model data uses the explicit `unknown-model` fallback; the adapter does not guess a model or provider.
@@ -90,11 +90,10 @@ The code on `master` adds the following behavior. It is **not included in the cu
 - **Local continuity hints:** up to 200 Hermes session IDs, their UNITARES UUIDs, and timestamps are retained in `<HERMES_HOME>/plugin-data/unitares/sessions.json`. No `client_session_id` or proof tokens are persisted. This records ancestry; it does not let a new process act as the predecessor.
 - **Numeric observations:** received tool callbacks are counted locally. Turn reports include tool-call and error counts, accumulated tool duration, and elapsed time since the turn-start hook, in milliseconds when available. Counting makes no network call and sends no tool text.
 - **Presence release:** finalize/reset attempts to release server presence when supported, then drops the in-memory binding. The lineage map remains for a later successor.
-- **Servers that do not score check-ins:** a check-in recorded without a policy action counts as a success, so reporting continues. No action is invented for it.
+- **Servers that do not score check-ins:** a check-in recorded without a policy action (`assessor: "none"` or an accepted idempotent replay) counts as a success, so reporting continues. No action is invented for it.
+- **Wall-clock hook timeout bound:** synchronous hooks run inside a helper thread bounded by both cooperative cancellation and a wall-clock 30-second timeout so a stalled server cannot hold a turn.
 
-If the lineage map is missing, unreadable, or its parent entry has been dropped from the bounded history, work continues with a fresh identity. Candidate coverage is exercised in [continuity tests](tests/test_hermes_continuity.py); those tests do not establish a successful live rollout.
-
-The candidate remains alpha and unpublished. Before a catalog update, validate one exact revision through clean installation, delegation, resume after finalization, in-place compaction, finalization, and server outage. Earlier soak results from another revision do not establish this candidate's readiness.
+If the lineage map is missing, unreadable, or its parent entry has been dropped from the bounded history, work continues with a fresh identity. Automated coverage lives in [continuity tests](tests/test_hermes_continuity.py) and [score-optional conformance tests](tests/test_score_optional_conformance.py).
 
 ### Failures and policy actions
 
@@ -114,7 +113,7 @@ Check `hermes plugins list` and warnings in your active profile's `logs/` direct
 | Reports stop after three turns when check-in scores are off | Version 0.3.3 needs `check_in_scores = true` (`UNITARES_CHECKIN_ASSESSOR=eisv`). Update to `master` or enable scores; see [Install and enable](#install-and-enable). |
 | Hook warnings followed by silence | Three consecutive failures open the session's circuit breaker. Fix the cause, then reset the session or restart Hermes. |
 | Public tool contract incompatibility | The server must advertise `sync_state` and either `onboard` or `start_session`. Check the server version and advertised tool configuration. |
-| No lineage or numeric turn observations | Check the installed version. The reviewed 0.3.3 plugin does not implement the 0.4.0a1 candidate features. |
+| No lineage or numeric turn observations | Check the installed version. Version 0.3.3 does not include the 0.4.0 continuity features. |
 
 ### Let the agent call UNITARES tools
 
@@ -134,7 +133,7 @@ This example is for the default local server without authentication. For bearer 
 
 ### Check installed runtime drift
 
-Connectivity, a version label, and current server guidance do not establish which adapter Hermes loads. To audit this candidate without minting an identity or changing the installation, run:
+Connectivity, a version label, and current server guidance do not establish which adapter Hermes loads. To audit an installed plugin without minting an identity or changing the installation, run:
 
 ```bash
 HERMES_PYTHON="$HOME/.hermes/hermes-agent/venv/bin/python"
@@ -157,7 +156,7 @@ For intentional contribution credit, first verify the current episode through it
 
 ### Advanced: manual binding and per-tool modes
 
-The example below targets this checkout's **0.4.0a1 candidate**. For a custom Hermes plugin, install this checkout into the Python environment Hermes uses:
+The example below targets **0.4.0**. For a custom Hermes plugin, install this checkout into the Python environment Hermes uses:
 
 ```bash
 python3 -m pip install .
@@ -170,7 +169,7 @@ Create a plugin that delegates to the binding. Use this as an alternative to the
 manifest_version: 1
 name: unitares
 kind: standalone
-version: 0.4.0a1
+version: 0.4.0
 description: UNITARES governance lifecycle adapter for Hermes
 provides_hooks:
   - pre_llm_call
@@ -199,7 +198,7 @@ Per-tool modes require explicit registration **and matching hook declarations** 
 | `enable_ambient=True` | `transform_tool_result` | Append governance annotations to tool results the agent sees. |
 | `enable_outcomes=True` | `post_tool_call` | Send tool success/failure observations. |
 
-For example, after ensuring all three hooks are declared in the manifest (`post_tool_call` is already present in the candidate example):
+For example, after ensuring all three hooks are declared in the manifest (`post_tool_call` is already present in the 0.4.0 example):
 
 ```python
 register_unitares(ctx, enable_gate=True, enable_ambient=True, enable_outcomes=True)
@@ -266,9 +265,9 @@ The [UNITARES server](https://github.com/cirwel/unitares) owns the durable recor
 
 ## Status
 
-**v0.4.0a1 — unpublished alpha candidate.** Signatures may change before 1.0.
+**v0.4.0 — pre-1.0 release.** Signatures may change before 1.0.
 
-Version 0.3.3 reads UNITARES `sync_state` decision envelopes (`action_summary` and `state_summary`) as well as older responses carrying a top-level `verdict` field; the unpublished candidate on `master` also reads compact check-in receipts (`sync_state.receipt.v1`). Opt-in gates respect the final policy action and typed `AGENT_PAUSED` refusals on later calls; an advisory cold-start pause deferred by policy does not block a tool. Guided decisions remain visible in ambient annotations. Contract fixtures were generated by UNITARES's actual envelope builder at commit [`f5cb44268`](https://github.com/cirwel/unitares/commit/f5cb44268e63247e31ec99ea7dca816e931a8e91), covering minimal, compact, standard, mirror, and full responses. This validates response compatibility; it is not an end-to-end Hermes deployment test.
+Version 0.4.0 reads UNITARES `sync_state` decision envelopes (`action_summary` and `state_summary`), compact check-in receipts (`sync_state.receipt.v1`), score-optional receipts (`assessor: "none"` and accepted `idempotent_replay`), and older responses carrying a top-level `verdict` field. Opt-in gates respect the final policy action and typed `AGENT_PAUSED` refusals on later calls; an advisory cold-start pause deferred by policy does not block a tool. Guided decisions remain visible in ambient annotations. Contract fixtures were generated by UNITARES's actual envelope builder at commits [`f5cb44268`](https://github.com/cirwel/unitares/commit/f5cb44268e63247e31ec99ea7dca816e931a8e91) and [`0c12769c2`](https://github.com/cirwel/unitares/commit/0c12769c25918e483e8e81bc48639353b336bcf9), covering minimal, compact, standard, mirror, full, receipt, and score-optional responses.
 
 Supported integrations:
 
