@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from unitares_host_adapter.core import UnitaresAdapter
+from unitares_host_adapter.core import OnboardingInProgress, UnitaresAdapter
 from unitares_host_adapter.types import LocalConfigError, MissingServerURLError
 
 # Adapter most recently touched by a hook. Returned from register() for backward
@@ -333,6 +333,7 @@ def register(
     _adapters = {}
     failure_counts: dict[str, int] = {}
     open_circuits: set[str] = set()
+    adapter_lock = threading.Lock()
     links = session_links if session_links is not None else SessionLinks(_default_links_path())
     lookup = session_lookup or _default_session_lookup
     turn_counts: dict[str, dict[str, float]] = {}
@@ -356,6 +357,10 @@ def register(
             return False, None
         try:
             value = _run(awaitable_factory())
+        except OnboardingInProgress:
+            # Another hook owns the attempt. Skip this hook without treating
+            # contention as either a success or a circuit-breaking failure.
+            return False, None
         except (Exception, asyncio.CancelledError) as exc:
             count = failure_counts.get(session_id, 0) + 1
             failure_counts[session_id] = count
@@ -381,10 +386,13 @@ def register(
 
     def _adapter_for(session_id: str) -> Any:
         global _adapter
-        if session_id not in _adapters:
-            _adapters[session_id] = factory()
-        _adapter = _adapters[session_id]
-        return _adapter
+        # Concurrent hooks must share one adapter so its onboarding guard is
+        # effective; constructing two adapters could otherwise mint twice.
+        with adapter_lock:
+            if session_id not in _adapters:
+                _adapters[session_id] = factory()
+            _adapter = _adapters[session_id]
+            return _adapter
 
     def _ensure_session(**kwargs: Any) -> Any:
         session_id = _session_key(kwargs)
