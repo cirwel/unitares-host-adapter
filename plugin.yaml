@@ -1,7 +1,7 @@
 manifest_version: 1
 name: unitares
 kind: standalone
-version: 0.4.0a1
+version: 0.4.0
 description: "Records each Hermes session on a UNITARES server you run: linked session identities and one check-in per completed turn with numeric tool counts and durations. Fail-open; never blocks the agent."
 author: Kenny Wang
 license: Apache-2.0

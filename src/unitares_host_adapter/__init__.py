@@ -12,7 +12,7 @@ from unitares_host_adapter.types import (
     Verdict,
 )
 
-__version__ = "0.4.0a1"
+__version__ = "0.4.0"
 
 __all__ = [
     "UnitaresAdapter",
