@@ -211,9 +211,49 @@ The default privacy disclosure above applies to light mode. Per-tool modes send 
 ### Claude Code and Codex
 
 Use [UNITARES for Claude Code and Codex](https://github.com/cirwel/unitares-governance-plugin#install)
-for those hosts' installation steps, hooks, and skills. This Hermes adapter
-does not install their integrations. Its `uhaa` helper only exposes
-`--version` and `spec`.
+for those hosts' installation steps, hooks, and skills. This adapter does not
+install their IDE hooks; its `uhaa` CLI exposes `--version`, `spec`,
+`t3-collector`, and `mcp-shim`.
+
+### T3 Code (passive external-signal collector)
+
+For multi-provider sessions under T3 Code (Codex, Antigravity, Cursor, Claude)
+without inline IDE hooks, run the read-only out-of-band outcome collector
+(`uhaa-t3-collector`, stdlib-only, no extra dependencies):
+
+```bash
+UNITARES_MCP_URL=http://127.0.0.1:8767/mcp/ \
+UNITARES_OPERATOR_TOKEN=your-operator-token \
+uhaa-t3-collector --daemon
+```
+
+The collector opens T3 Code's SQLite store (`~/.t3/userdata/statev2.sqlite`)
+strictly read-only (`mode=ro`, `PRAGMA query_only=ON`), onboards its own
+`t3_code_harness` identity, and posts terminal run and `app_owned` delegation
+metadata to `POST /v1/harness/outcome` with
+`verification_source="external_signal"`. It sends only status, provider/model,
+IDs, and duration metadata — never prompts, message text, file paths, tool
+arguments, or fabricated confidence values. Cursor and identity state default
+to `~/.local/state/unitares/t3-collector/`. Use `--dry-run --once --backfill 50`
+to inspect normalized events locally without contacting a server.
+
+### Hookless MCP clients (session-binding shim)
+
+For Streamable HTTP MCP clients that cannot run `PreToolUse` hooks to attach
+`X-Session-ID` (for example Cursor or other generic MCP editors), run the local
+session-binding shim in front of your UNITARES `/mcp/` endpoint:
+
+```bash
+python3 -m pip install "unitares-host-adapter[proxy] @ git+https://github.com/cirwel/unitares-host-adapter"
+UNITARES_MCP_URL=http://127.0.0.1:8767/mcp/ \
+uhaa-mcp-shim --session-file ~/.local/state/unitares/mcp-shim.session
+# listens on http://127.0.0.1:8768/mcp/ -> point your client's MCP URL here
+```
+
+The shim injects `X-Session-ID` only when the incoming request does not already
+carry one (preserving explicit caller/subagent session headers), optionally
+adds `Authorization: Bearer $UNITARES_BEARER` when absent, and forwards
+Streamable HTTP and SSE responses without inspecting tool payloads.
 
 ### Any MCP-capable host (explicit-only fallback)
 
@@ -258,6 +298,8 @@ These are library capabilities. The default Hermes plugin uses automatic turn re
 | [`src/unitares_host_adapter/bindings/hermes.py`](./src/unitares_host_adapter/bindings/hermes.py) | Hermes lifecycle hooks and opt-in tool modes. |
 | [`src/unitares_host_adapter/hermes_audit.py`](./src/unitares_host_adapter/hermes_audit.py) | Identity-neutral installed Git/source and fresh-import drift audit. |
 | [`src/unitares_host_adapter/bindings/openai_proxy.py`](./src/unitares_host_adapter/bindings/openai_proxy.py) | OpenAI-compatible governance proxy. |
+| [`src/unitares_host_adapter/bindings/mcp_session_shim.py`](./src/unitares_host_adapter/bindings/mcp_session_shim.py) | Local Streamable HTTP MCP `X-Session-ID` binding shim (`uhaa-mcp-shim`). |
+| [`src/unitares_host_adapter/bindings/t3_collector.py`](./src/unitares_host_adapter/bindings/t3_collector.py) | Passive read-only T3 Code external-signal collector (`uhaa-t3-collector`). |
 | [`SPEC.md`](./SPEC.md) | Host-agnostic delivery-surface specification. |
 | [`tests/`](./tests/) | Core, transport, binding, and plugin contract tests. |
 
@@ -276,6 +318,8 @@ Supported integrations:
 | Hermes directory plugin | Session identity and automatic turn reporting. |
 | Custom Hermes binding | Opt-in tool gating, annotations, and outcome observations. |
 | OpenAI-compatible proxy | Chat-completion request reporting and optional request gating under one proxy identity. |
+| T3 Code collector (`uhaa-t3-collector`) | Passive read-only external-signal outcome collection across T3 Code providers without inline hooks. |
+| MCP session shim (`uhaa-mcp-shim`) | Per-instance `X-Session-ID` injection for hookless Streamable HTTP MCP clients. |
 | Direct MCP configuration | Agent-initiated access to server tools, independent of the adapter. |
 
 Claude Code and Codex lifecycle hooks are provided by the separate [governance plugin](https://github.com/cirwel/unitares-governance-plugin). The Python package is installed from GitHub; it is not published on PyPI.

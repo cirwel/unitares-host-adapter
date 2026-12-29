@@ -1,12 +1,12 @@
 """`uhaa` — CLI entry point for the UNITARES host adapter.
 
-The surface is deliberately tiny:
+    uhaa --version                 # print adapter version
+    uhaa spec                      # print path to the delivery-surface spec
+    uhaa t3-collector [args...]    # run the passive T3 Code outcome collector
+    uhaa mcp-shim [args...]        # run the local MCP X-Session-ID shim
 
-    uhaa --version     # print adapter version
-    uhaa spec          # print path to the delivery-surface spec
-
-Host installers (install, gate, annotate, checkin) are not built yet. Host
-wiring lives in ``unitares_host_adapter.bindings`` and in ``uhaa-proxy``.
+Host wiring lives in ``unitares_host_adapter.bindings`` and in ``uhaa-proxy``,
+``uhaa-mcp-shim``, and ``uhaa-t3-collector``.
 """
 
 from __future__ import annotations
@@ -33,6 +33,16 @@ def main(argv: list[str] | None = None) -> int:
         print(spec_path if spec_path.exists() else "spec bundled with source distribution only")
         return 0
 
+    if args[0] == "t3-collector":
+        from unitares_host_adapter.bindings.t3_collector import main as collector_main
+
+        return collector_main(args[1:])
+
+    if args[0] == "mcp-shim":
+        from unitares_host_adapter.bindings.mcp_session_shim import main as shim_main
+
+        return shim_main(args[1:])
+
     print(f"unknown command: {args[0]}", file=sys.stderr)
     print(_help_text(), file=sys.stderr)
     return 2
@@ -43,10 +53,12 @@ def _help_text() -> str:
         "uhaa — UNITARES host adapter\n"
         "\n"
         "usage:\n"
-        "  uhaa --version   print adapter version\n"
-        "  uhaa spec        show path to the delivery-surface spec\n"
+        "  uhaa --version               print adapter version\n"
+        "  uhaa spec                    show path to the delivery-surface spec\n"
+        "  uhaa t3-collector [args...]  passive T3 Code external-signal collector\n"
+        "  uhaa mcp-shim [args...]      local MCP X-Session-ID binding shim\n"
         "\n"
-        "Host installers are not built yet; see the README for host wiring.\n"
+        "See the README for Hermes, OpenAI proxy, MCP shim, and T3 collector wiring.\n"
     )
 
 
