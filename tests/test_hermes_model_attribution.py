@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Callable
 
@@ -161,21 +160,19 @@ def test_startup_defers_model_and_lineage_until_first_turn(
     assert transport.calls[-1][1]["client_session_id"] == "test-proof-2"
 
 
-def test_failed_onboard_retries_with_current_model_without_persisting_proof(
+def test_failed_onboard_does_not_retry_or_persist_identity(
     attribution_binding: tuple[HookContext, AttributionTransport, hermes.SessionLinks],
     tmp_path: Path,
 ) -> None:
-    """Attribution is set before each attempted mint, while proof stays private."""
+    """An ambiguous failure must not trigger a second identity mint."""
     ctx, transport, links = attribution_binding
     transport.fail_next_onboard = True
     assert ctx.hooks["pre_llm_call"](session_id="retry", model="first-model") is None
     assert links.get("retry") is None
     assert ctx.hooks["pre_llm_call"](session_id="retry", model="retry-model") is None
     onboard = [args for name, args in transport.calls if name == "onboard"]
-    assert [args["model_type"] for args in onboard] == ["first-model", "retry-model"]
-    stored = json.loads((tmp_path / "sessions.json").read_text())
-    assert set(stored["retry"]) == {"agent_uuid", "t"}
-    assert "test-proof" not in json.dumps(stored)
+    assert [args["model_type"] for args in onboard] == ["first-model"]
+    assert not (tmp_path / "sessions.json").exists()
 
 
 def test_cached_uuid_does_not_become_session_proof(
@@ -191,5 +188,5 @@ def test_cached_uuid_does_not_become_session_proof(
     assert onboard["parent_agent_id"] == "cached-predecessor-uuid"
     assert onboard["spawn_reason"] == "explicit"
     assert "client_session_id" not in onboard
-    assert "client_session_id" not in transport.calls[-1][1]
-    assert links.get("resumed") == "test-uuid-1"
+    assert [name for name, _ in transport.calls] == ["onboard"]
+    assert links.get("resumed") == "cached-predecessor-uuid"

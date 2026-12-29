@@ -244,11 +244,11 @@ async def test_session_start_does_not_rebind_or_reuse_stale_proof_on_onboard_fai
     assert a.session_id == "old-session"
     assert a.client_session_id == "old-csid"
 
-    with pytest.raises(RuntimeError, match="onboard failed"):
+    with pytest.raises(ValueError, match="not confirmed"):
         await a.on_session_start("new-session", purpose="retry-test")
 
     onboard_calls = [call for call in t.calls if call[0] == "onboard"]
-    assert len(onboard_calls) == 2
+    assert len(onboard_calls) == 1
 
 
 @pytest.mark.asyncio
