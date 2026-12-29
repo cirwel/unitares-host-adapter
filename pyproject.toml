@@ -43,6 +43,8 @@ dev = [
 [project.scripts]
 uhaa = "unitares_host_adapter.cli:main"
 uhaa-proxy = "unitares_host_adapter.bindings.openai_proxy:main"
+uhaa-mcp-shim = "unitares_host_adapter.bindings.mcp_session_shim:main"
+uhaa-t3-collector = "unitares_host_adapter.bindings.t3_collector:main"
 
 [project.urls]
 Homepage = "https://github.com/CIRWEL/unitares-host-adapter"
