@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from unitares_host_adapter.core import UnitaresAdapter
+from unitares_host_adapter.core import OnboardingInProgress, UnitaresAdapter
 from unitares_host_adapter.types import LocalConfigError, MissingServerURLError
 
 # Adapter most recently touched by a hook. Returned from register() for backward
@@ -357,6 +357,10 @@ def register(
             return False, None
         try:
             value = _run(awaitable_factory())
+        except OnboardingInProgress:
+            # Another hook owns the attempt. Skip this hook without treating
+            # contention as either a success or a circuit-breaking failure.
+            return False, None
         except (Exception, asyncio.CancelledError) as exc:
             count = failure_counts.get(session_id, 0) + 1
             failure_counts[session_id] = count

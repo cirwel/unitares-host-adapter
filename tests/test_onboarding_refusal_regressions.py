@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from unitares_host_adapter.bindings.hermes import SessionLinks, register
-from unitares_host_adapter.core import UnitaresAdapter
+from unitares_host_adapter.core import OnboardingInProgress, UnitaresAdapter
 from unitares_host_adapter.types import Verdict
 
 
@@ -152,6 +152,7 @@ def test_explicit_block_survives_error_at_actual_hermes_gate(response):
     {"action_summary": {"action": "proceed"}, "raw_governance": {"success": False}},
     {"success": False, "raw_governance": {"action": "proceed"}},
     {"success": False, "action": "unknown"},
+    {"success": False, "state_summary": {"value": "pause"}},
 ])
 def test_indeterminate_error_still_fails_open_at_hermes_gate(response):
     ctx = Context()
@@ -261,3 +262,149 @@ def test_concurrent_hermes_hooks_share_one_adapter_and_mint():
         second.result(timeout=2)
     assert len(adapters) == 1
     assert [name for name, _ in transport.calls] == ["onboard"]
+
+
+def test_hermes_inflight_contention_does_not_trip_failure_circuit():
+    class WaitingTransport(ScriptedTransport):
+        def __init__(self):
+            super().__init__({"client_session_id": "proof"}, {"action": "proceed"})
+            self.dispatched = threading.Event()
+            self.release = threading.Event()
+
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            if name == "onboard":
+                self.dispatched.set()
+                assert self.release.wait(3)
+                return self.onboard
+            return self.sync
+
+    transport = WaitingTransport()
+    ctx = Context()
+    register(ctx, adapter=UnitaresAdapter(transport), session_links=SessionLinks(None),
+             session_lookup=lambda _: None)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(ctx.hooks["pre_llm_call"], session_id="host")
+        assert transport.dispatched.wait(2)
+        try:
+            concurrent = [pool.submit(ctx.hooks["pre_llm_call"], session_id="host")
+                          for _ in range(3)]
+            for future in concurrent:
+                assert future.result(timeout=2) is None
+        finally:
+            transport.release.set()
+        assert first.result(timeout=2) is None
+    assert ctx.hooks["post_llm_call"](session_id="host") is None
+    assert [name for name, _ in transport.calls] == ["onboard", "sync_state"]
+    assert transport.calls[-1][1]["client_session_id"] == "proof"
+
+
+@pytest.mark.parametrize("response", [
+    {"success": False, "action": "proceed",
+     "raw_governance": {"action_summary": {"action": "pause", "reason": "hold"}}},
+    {"action_summary": {"action": "proceed"}, "decision": {"action": "reject"},
+     "raw_governance": {"success": False}},
+    {"action": "unknown", "raw_governance": {"success": False,
+     "verdict": {"decision_action": "reject"}}},
+    {"success": False, "action": "pause", "raw_governance": {"action": "reject"}},
+])
+def test_hermes_gate_blocks_most_restrictive_action_in_error_envelope(response):
+    adapter = UnitaresAdapter(ScriptedTransport({"client_session_id": "proof"}, response))
+    ctx = Context()
+    register(ctx, adapter=adapter, enable_gate=True, session_links=SessionLinks(None),
+             session_lookup=lambda _: None)
+    assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read")["action"] == "block"
+    if response.get("action") == "pause":
+        assert adapter._verdict_from_raw(response).action == "reject"
+
+
+def test_successful_final_proceed_still_outranks_nested_advisory_pause():
+    response = {"success": True, "action_summary": {"action": "proceed"},
+                "raw_governance": {"verdict": "pause"}}
+    ctx = Context()
+    register(ctx, adapter=UnitaresAdapter(ScriptedTransport({"client_session_id": "proof"}, response)),
+             enable_gate=True, session_links=SessionLinks(None), session_lookup=lambda _: None)
+    assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_dispatch", [False, True])
+async def test_cancellation_before_or_after_dispatch_preserves_mint_safety(cancel_during_dispatch):
+    class CancelTransport(ScriptedTransport):
+        def __init__(self):
+            super().__init__({"client_session_id": "proof"})
+            self.entered = asyncio.Event()
+            self.wait_forever = asyncio.Event()
+            self.block = True
+
+        async def list_tools(self):
+            if self.block and not cancel_during_dispatch:
+                self.entered.set()
+                await self.wait_forever.wait()
+            return await super().list_tools()
+
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            if self.block and cancel_during_dispatch:
+                self.entered.set()
+                await self.wait_forever.wait()
+            return self.onboard
+
+    transport = CancelTransport()
+    adapter = UnitaresAdapter(transport)
+    task = asyncio.create_task(adapter.on_session_start("host"))
+    await asyncio.wait_for(transport.entered.wait(), 1)
+    if cancel_during_dispatch:
+        with pytest.raises(OnboardingInProgress):
+            await adapter.on_session_start("host")
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    transport.block = False
+    if cancel_during_dispatch:
+        with pytest.raises(ValueError, match="not confirmed") as exc:
+            await adapter.on_session_start("host")
+        assert not isinstance(exc.value, OnboardingInProgress)
+        assert adapter.client_session_id is None
+    else:
+        await adapter.on_session_start("host")
+        assert adapter.client_session_id == "proof"
+    assert len(transport.calls) == 1
+
+
+def test_hermes_true_discovery_failures_still_open_the_circuit(caplog):
+    class BrokenDiscovery(ScriptedTransport):
+        def __init__(self):
+            super().__init__({})
+            self.attempts = 0
+
+        async def list_tools(self):
+            self.attempts += 1
+            raise RuntimeError("discovery unavailable")
+
+    transport = BrokenDiscovery()
+    ctx = Context()
+    register(ctx, adapter=UnitaresAdapter(transport), session_links=SessionLinks(None),
+             session_lookup=lambda _: None)
+    for _ in range(4):
+        assert ctx.hooks["pre_llm_call"](session_id="host") is None
+    assert transport.attempts == 3
+    assert "consecutive_failures=3; circuit_open=True" in caplog.text
+
+
+def test_hermes_ambiguous_dispatch_is_a_failure_and_never_remints(caplog):
+    class DisconnectedTransport(ScriptedTransport):
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            raise ConnectionError("response lost after dispatch")
+
+    transport = DisconnectedTransport({})
+    adapter = UnitaresAdapter(transport)
+    ctx = Context()
+    register(ctx, adapter=adapter, enable_gate=True, session_links=SessionLinks(None),
+             session_lookup=lambda _: None)
+    for _ in range(4):
+        assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read") is None
+    assert [name for name, _ in transport.calls] == ["onboard"]
+    assert adapter.session_id is None
+    assert "consecutive_failures=3; circuit_open=True" in caplog.text
