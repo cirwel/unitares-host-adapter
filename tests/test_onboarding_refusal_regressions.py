@@ -1,5 +1,9 @@
 """Mocked regressions for onboarding and inconsistent governance replies."""
 
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from unitares_host_adapter.bindings.hermes import SessionLinks, register
@@ -123,4 +127,137 @@ def test_failed_onboarding_hermes_hooks_fail_open_without_unbound_calls_or_links
         assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read") is None
     assert adapter.session_id is None
     assert links.get("host") is None
+    assert [name for name, _ in transport.calls] == ["onboard"]
+
+
+@pytest.mark.parametrize("response", [
+    {"action_summary": {"action": "pause", "reason": "hold"},
+     "raw_governance": {"success": False, "error": "failed"}},
+    {"success": False, "decision": {"action": "reject", "reason": "hold"}},
+    {"success": False, "raw_governance": {"action_summary": {"action": "pause"}}},
+    {"raw_governance": {"success": False, "action": "block"}},
+])
+def test_explicit_block_survives_error_at_actual_hermes_gate(response):
+    transport = ScriptedTransport({"client_session_id": "proof"}, response)
+    ctx = Context()
+    register(ctx, adapter=UnitaresAdapter(transport), enable_gate=True,
+             session_links=SessionLinks(None), session_lookup=lambda _: None)
+    result = ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read")
+    assert result["action"] == "block"
+    assert transport.calls[-1][1]["client_session_id"] == "proof"
+
+
+@pytest.mark.parametrize("response", [
+    {"success": False},
+    {"action_summary": {"action": "proceed"}, "raw_governance": {"success": False}},
+    {"success": False, "raw_governance": {"action": "proceed"}},
+    {"success": False, "action": "unknown"},
+])
+def test_indeterminate_error_still_fails_open_at_hermes_gate(response):
+    ctx = Context()
+    register(ctx, adapter=UnitaresAdapter(ScriptedTransport({"client_session_id": "proof"}, response)),
+             enable_gate=True, session_links=SessionLinks(None), session_lookup=lambda _: None)
+    assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read") is None
+
+
+@pytest.mark.asyncio
+async def test_interleaved_discovery_mints_same_session_only_once():
+    class InterleavedTransport(ScriptedTransport):
+        def __init__(self):
+            super().__init__({"client_session_id": "proof", "agent_uuid": "uuid"})
+            self.discoveries = 0
+            self.both_discovering = asyncio.Event()
+            self.continue_discovery = asyncio.Event()
+            self.dispatched = asyncio.Event()
+            self.continue_mint = asyncio.Event()
+
+        async def list_tools(self):
+            self.discoveries += 1
+            if self.discoveries == 2:
+                self.both_discovering.set()
+            await self.continue_discovery.wait()
+            return await super().list_tools()
+
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            self.dispatched.set()
+            await self.continue_mint.wait()
+            return self.onboard
+
+    transport = InterleavedTransport()
+    adapter = UnitaresAdapter(transport)
+    tasks = [asyncio.create_task(adapter.on_session_start("host")) for _ in range(2)]
+    await asyncio.wait_for(transport.both_discovering.wait(), 1)
+    transport.continue_discovery.set()
+    await asyncio.wait_for(transport.dispatched.wait(), 1)
+    await asyncio.sleep(0)
+    assert len(transport.calls) == 1
+    transport.continue_mint.set()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(result is None or isinstance(result, ValueError) for result in results)
+    assert adapter.session_id == "host"
+    assert adapter.client_session_id == "proof"
+    await adapter.on_session_start("host")
+    assert len(transport.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_failure_does_not_reserve_onboarding():
+    class FlakyDiscovery(ScriptedTransport):
+        def __init__(self):
+            super().__init__({"client_session_id": "proof"})
+            self.attempts = 0
+
+        async def list_tools(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("offline")
+            return await super().list_tools()
+
+    transport = FlakyDiscovery()
+    adapter = UnitaresAdapter(transport)
+    with pytest.raises(RuntimeError, match="offline"):
+        await adapter.on_session_start("host")
+    await adapter.on_session_start("host")
+    assert adapter.client_session_id == "proof"
+    assert len(transport.calls) == 1
+
+
+def test_concurrent_hermes_hooks_share_one_adapter_and_mint():
+    transport = ScriptedTransport({"client_session_id": "proof", "agent_uuid": "uuid"})
+    first_factory = threading.Event()
+    second_factory = threading.Event()
+    release_factory = threading.Event()
+    second_hook_started = threading.Event()
+    adapters = []
+
+    def factory():
+        adapters.append(UnitaresAdapter(transport))
+        if len(adapters) == 1:
+            first_factory.set()
+            assert release_factory.wait(2)
+        else:
+            second_factory.set()
+        return adapters[-1]
+
+    ctx = Context()
+    register(ctx, adapter_factory=factory, session_links=SessionLinks(None),
+             session_lookup=lambda _: None)
+
+    def second_hook():
+        second_hook_started.set()
+        return ctx.hooks["pre_llm_call"](session_id="host")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ctx.hooks["pre_llm_call"], session_id="host")
+        assert first_factory.wait(2)
+        second = pool.submit(second_hook)
+        assert second_hook_started.wait(2)
+        try:
+            assert not second_factory.wait(0.2)
+        finally:
+            release_factory.set()
+        first.result(timeout=2)
+        second.result(timeout=2)
+    assert len(adapters) == 1
     assert [name for name, _ in transport.calls] == ["onboard"]

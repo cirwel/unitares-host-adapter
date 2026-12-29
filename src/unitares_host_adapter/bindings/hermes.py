@@ -333,6 +333,7 @@ def register(
     _adapters = {}
     failure_counts: dict[str, int] = {}
     open_circuits: set[str] = set()
+    adapter_lock = threading.Lock()
     links = session_links if session_links is not None else SessionLinks(_default_links_path())
     lookup = session_lookup or _default_session_lookup
     turn_counts: dict[str, dict[str, float]] = {}
@@ -381,10 +382,13 @@ def register(
 
     def _adapter_for(session_id: str) -> Any:
         global _adapter
-        if session_id not in _adapters:
-            _adapters[session_id] = factory()
-        _adapter = _adapters[session_id]
-        return _adapter
+        # Concurrent hooks must share one adapter so its onboarding guard is
+        # effective; constructing two adapters could otherwise mint twice.
+        with adapter_lock:
+            if session_id not in _adapters:
+                _adapters[session_id] = factory()
+            _adapter = _adapters[session_id]
+            return _adapter
 
     def _ensure_session(**kwargs: Any) -> Any:
         session_id = _session_key(kwargs)

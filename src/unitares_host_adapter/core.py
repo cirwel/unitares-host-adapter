@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from typing import Any, Optional, Protocol
 
 from unitares_host_adapter.types import (
@@ -64,6 +65,7 @@ class UnitaresAdapter:
         # A returned but unusable response may follow a successful mint. Do not
         # silently repeat force_new on the same adapter and create more identities.
         self._onboard_unconfirmed = False
+        self._onboard_lock = threading.Lock()
         self._release_unsupported = False
         self._available_tools: Optional[set[str]] = None
         self._unassessed_disclosed: set[str] = set()
@@ -101,8 +103,6 @@ class UnitaresAdapter:
         created an identity even if the response was lost. Bindings retain
         their existing fail-open behavior; a new adapter starts a new attempt.
         """
-        if self._onboard_unconfirmed:
-            raise ValueError("UNITARES onboarding response was not confirmed")
         await self._ensure_tools(REQUIRED_LIFECYCLE_TOOLS)
         arguments: dict[str, Any] = {
             "name": self._agent_label or f"host-session:{session_id}",
@@ -114,9 +114,15 @@ class UnitaresAdapter:
             arguments["parent_agent_id"] = parent_agent_id
             arguments["spawn_reason"] = spawn_reason
         onboard_tool = self._onboard_tool()
-        # A timeout or disconnect after dispatch can also hide a successful
-        # force_new mint. Mark it uncertain before the transport is entered.
-        self._onboard_unconfirmed = True
+        # Discovery can yield to another caller (or run on another event loop).
+        # Atomically recheck and reserve the mint only after discovery succeeds.
+        with self._onboard_lock:
+            if self._onboard_unconfirmed:
+                raise ValueError("UNITARES onboarding response was not confirmed")
+            if self._session_id == session_id and self._client_session_id:
+                return
+            # A timeout or disconnect can hide a successful force_new mint.
+            self._onboard_unconfirmed = True
         raw = await self._transport.call_tool(onboard_tool, arguments)
         nested = raw.get("raw_governance") if isinstance(raw, dict) else None
         envelopes = (raw, nested) if isinstance(nested, dict) else (raw,)
@@ -130,13 +136,13 @@ class UnitaresAdapter:
             or not isinstance(proof, str)
             or not proof.strip()
         ):
-            self._onboard_unconfirmed = True
             raise ValueError("UNITARES onboarding response was not confirmed")
-        self._session_id = session_id
-        self._client_session_id = proof
         agent_uuid = _find(raw, "agent_uuid")
-        self._agent_uuid = agent_uuid if isinstance(agent_uuid, str) and agent_uuid.strip() else None
-        self._onboard_unconfirmed = False
+        with self._onboard_lock:
+            self._session_id = session_id
+            self._client_session_id = proof
+            self._agent_uuid = agent_uuid if isinstance(agent_uuid, str) and agent_uuid.strip() else None
+            self._onboard_unconfirmed = False
 
     async def on_session_end(self, session_id: str, **_: Any) -> None:
         """Optional final check-in on session close. No-op if not supported by the host."""
@@ -461,8 +467,7 @@ class UnitaresAdapter:
                 return Verdict(action="pause", message=item.get("error") or "Agent is paused", raw=raw)
         if any(item.get("refused") is True for item in envelopes):
             return Verdict(action="reject", message="UNITARES refused this request", raw=raw)
-        if any(item.get("success") is False or "error" in item for item in envelopes):
-            raise ValueError("UNITARES response contains no supported policy action")
+        failed = any(item.get("success") is False or "error" in item for item in envelopes)
         source = raw
         summary = raw.get("action_summary")
         summary = summary if isinstance(summary, dict) else {}
@@ -484,6 +489,8 @@ class UnitaresAdapter:
             if not UnitaresAdapter._has_policy_signal(root_policy) and isinstance(nested, dict):
                 # Parse the nested envelope using the same precedence rules.
                 nested_verdict = UnitaresAdapter._verdict_from_raw(nested)
+                if failed and not nested_verdict.blocks:
+                    raise ValueError("UNITARES response contains no supported policy action")
                 return Verdict(
                     action=nested_verdict.action, message=nested_verdict.message,
                     margin=nested_verdict.margin, raw=raw,
@@ -526,6 +533,10 @@ class UnitaresAdapter:
         if action not in {"proceed", "guide", "pause", "reject"}:
             # Bindings already handle errors fail-open. Do not manufacture a
             # successful governance decision from an unrecognized response.
+            raise ValueError("UNITARES response contains no supported policy action")
+        if failed and action not in {"pause", "reject"}:
+            # An inconsistent failure cannot establish approval, but an
+            # explicit block must not be masked by a fail-open exception.
             raise ValueError("UNITARES response contains no supported policy action")
         if not message and action != "proceed":
             caveat = raw.get("verdict_caveat")
