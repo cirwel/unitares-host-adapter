@@ -141,8 +141,9 @@ gate, annotate or record an outcome. Do not register this binding if callers
 can duplicate both IDs or open foreground turns under another caller's session.
 
 There is one active foreground turn per session. A new turn supersedes the
-previous one. `post_llm_call` consumes its counters and `on_session_end` also
-clears interrupted turns without releasing the session. An unmatched tool
+previous one. A matching `post_llm_call` consumes its counters. A matching
+`on_session_end` clears interrupted turns without releasing the session.
+An untagged terminal cannot close an identified turn. An unmatched tool
 callback has no governance effect and Hermes continues normally. This also
 applies when turn IDs are absent, onboarding fails, or compaction changes
 the session ID mid-turn. A completion can still report the turn under the

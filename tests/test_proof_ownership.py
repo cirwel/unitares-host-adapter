@@ -241,6 +241,37 @@ def test_hermes_replacement_turn_discards_old_counts_and_ignores_late_events():
     assert counts["turn_tool_calls"] == 1 and counts["turn_tool_errors"] == 0
 
 
+@pytest.mark.parametrize("terminal", ["on_session_end", "post_llm_call"])
+@pytest.mark.parametrize("metadata", [{}, {"turn_id": "fork", "platform": "subagent", "parent_session_id": "same"}])
+def test_hermes_foreign_terminal_cannot_retire_the_foreground_turn(terminal, metadata):
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
+    owner = dict(session_id="same", turn_id="owner")
+    ctx.pre_llm_call(**owner, platform="cli")
+    getattr(ctx, terminal)(session_id="same", **metadata)
+    ctx.post_tool_call(**owner, tool_name="foreground")
+    ctx.post_llm_call(**owner)
+    assert [name for name, _ in transport.calls] == ["onboard", "record_result", "sync_state"]
+    getattr(ctx, terminal)(session_id="same", turn_id="stale", platform="subagent")
+    ctx.pre_llm_call(session_id="same", turn_id="next")
+    ctx.post_tool_call(session_id="same", turn_id="next", tool_name="foreground")
+    assert transport.calls[-1][0] == "record_result"
+
+
+def test_hermes_invalid_duration_cannot_break_turn_reporting():
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport))
+    owner = dict(session_id="same", turn_id="owner")
+    ctx.pre_llm_call(**owner)
+    for duration in (float("inf"), float("nan"), 10**400, True, -1, 13):
+        ctx.post_tool_call(**owner, duration_ms=duration)
+    ctx.post_llm_call(**owner)
+    counts = transport.calls[-1][1]["sensor_data"]["afferents"]["values"]
+    assert counts["turn_tool_calls"] == 6 and counts["turn_tool_ms"] == 13
+
+
 @pytest.mark.parametrize("parent_metadata", [{}, {"parent_session_id": "same"}])
 def test_hermes_disables_an_ambiguous_route(parent_metadata):
     transport = Transport()
@@ -320,6 +351,37 @@ def test_hermes_interrupted_during_onboarding_cannot_reactivate_tool_hooks():
     ctx.post_tool_call(**second, tool_name="foreground")
     ctx.on_session_end(**second, failed=True)
     ctx.post_tool_call(**second, tool_name="after-failure")
+    assert [name for name, _ in transport.calls] == ["onboard", "record_result"]
+
+
+@pytest.mark.parametrize("next_id", ["first", "second"])
+def test_hermes_overlapping_starts_keep_only_the_current_turn(next_id):
+    ctx = Hooks()
+    transport = Transport()
+    entered, resume = threading.Event(), threading.Event()
+
+    def factory():
+        entered.set()
+        assert resume.wait(5)
+        return UnitaresAdapter.for_exclusive_owner(transport)
+
+    register(ctx, adapter_factory=factory, enable_outcomes=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ctx.pre_llm_call, session_id="same", turn_id="first")
+        assert entered.wait(3)
+        second = pool.submit(ctx.pre_llm_call, session_id="same", turn_id=next_id)
+        try:
+            # Exercise a duplicate or replacement while the first factory is paused.
+            second_done = threading.Event()
+            second.add_done_callback(lambda _: second_done.set())
+            second_done.wait(0.2)
+        finally:
+            resume.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
+    if next_id != "first":
+        ctx.post_tool_call(session_id="same", turn_id="first", tool_name="late")
+    ctx.post_tool_call(session_id="same", turn_id=next_id, tool_name="current")
     assert [name for name, _ in transport.calls] == ["onboard", "record_result"]
 
 

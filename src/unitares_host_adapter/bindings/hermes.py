@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -305,6 +306,17 @@ class _Turn:
     errors: int = 0
     ms: float = 0.0
 
+    def count(self, success: bool, duration: Any) -> None:
+        self.calls += 1
+        self.errors += int(not success)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
+            try:
+                total = self.ms + duration
+            except OverflowError:
+                return
+            if math.isfinite(total):
+                self.ms = total
+
     def afferents(self) -> dict[str, float]:
         values = {
             "turn_tool_calls": self.calls,
@@ -352,7 +364,8 @@ def register(
     ambiguous: set[str] = set()
     failure_counts: dict[str, int] = {}
     open_circuits: set[str] = set()
-    adapter_lock = threading.Lock()
+    adapter_lock = threading.Condition()
+    starting: set[str] = set()
     links = session_links if session_links is not None else SessionLinks(_default_links_path())
     lookup = session_lookup or _default_session_lookup
     turns: dict[str, _Turn] = {}
@@ -362,13 +375,21 @@ def register(
     else:
         factory = adapter_factory or _build_default_adapter
 
-    def _session_key_locked(kwargs: dict[str, Any], *, tool: bool = False) -> str:
+    def _session_key_locked(
+        kwargs: dict[str, Any], *, tool: bool = False, terminal: bool = False,
+    ) -> str:
         """Reject conflicting lifecycle evidence, including later unlabelled tools."""
         key = kwargs.get("session_id")
         if not isinstance(key, str) or not key.strip():
             return ""
+        turn = turns.get(key)
+        if terminal:
+            # Discard stale events before interpreting their role hints.
+            if turn and turn.turn_id != _turn_id(kwargs):
+                return ""
+            if not turn and _turn_id(kwargs) and key in _adapters:
+                return ""
         if tool:
-            turn = turns.get(key)
             if not turn or turn.started is None or not turn.turn_id or turn.turn_id != _turn_id(kwargs):
                 return ""
         platform = kwargs.get("platform")
@@ -403,18 +424,20 @@ def register(
         awaitable_factory: Callable[[], Any],
     ) -> tuple[bool, Any]:
         """Run fail-open and stop retrying after bounded consecutive failures."""
-        if session_id in open_circuits:
-            return False, None
+        with adapter_lock:
+            if session_id in open_circuits:
+                return False, None
         try:
             value = _run(awaitable_factory())
         except (OnboardingInProgress, OwnershipRequired):
             # A foreign dispatch must not open the owner's failure circuit.
             return False, None
         except (Exception, asyncio.CancelledError) as exc:
-            count = failure_counts.get(session_id, 0) + 1
-            failure_counts[session_id] = count
-            if count >= _HOOK_FAILURE_LIMIT:
-                open_circuits.add(session_id)
+            with adapter_lock:
+                count = failure_counts.get(session_id, 0) + 1
+                failure_counts[session_id] = count
+                if count >= _HOOK_FAILURE_LIMIT:
+                    open_circuits.add(session_id)
             if count == 1 or count == _HOOK_FAILURE_LIMIT:
                 # Only local-config advice (missing URL, refused Host) is logged
                 # verbatim; its message is built locally. Other errors may carry
@@ -430,7 +453,8 @@ def register(
                     count >= _HOOK_FAILURE_LIMIT,
                 )
             return False, None
-        failure_counts.pop(session_id, None)
+        with adapter_lock:
+            failure_counts.pop(session_id, None)
         return True, value
 
     def _new_adapter(session_id: str, is_child: bool, attempt: object) -> Any:
@@ -451,9 +475,9 @@ def register(
         return candidate
 
     def _ensure_session(session_id: str, kwargs: dict[str, Any], *, opening: _Turn | None = None) -> Any:
-        if not session_id or session_id in open_circuits:
-            return None
         with adapter_lock:
+            if not session_id or session_id in open_circuits:
+                return None
             if session_id in retiring or session_id in creating or session_id in ambiguous:
                 return None
             if turns.get(session_id) is not opening:
@@ -590,38 +614,49 @@ def register(
             if not session_id or session_id in retiring:
                 return
             current = turns.get(session_id)
-            if current and current.started is not None and turn.turn_id and current.turn_id == turn.turn_id:
-                return  # Repeated start for the same foreground turn.
+            if current and current.turn_id == turn.turn_id:
+                if session_id in starting or (turn.turn_id and current.started is not None):
+                    return  # Repeated start for the same foreground turn.
             # Replace even on missing IDs or failed onboarding. Hermes can
             # abandon a timed-out hook while its worker is still running.
             turns[session_id] = turn
-        active = _ensure_session(session_id, kwargs, opening=turn)
-        with adapter_lock:
-            if turns.get(session_id) is turn and active is not None and _adapters.get(session_id) is active:
-                turn.started = time.monotonic()
+            # A previous hook worker may still be creating the session. Wait
+            # without holding the registry lock, then recheck this caller.
+            if session_id in starting:
+                ready = adapter_lock.wait_for(lambda: session_id not in starting, _HOOK_TIMEOUT_SECONDS)
+                if not ready or turns.get(session_id) is not turn or not _session_key_locked(kwargs):
+                    return
+            starting.add(session_id)
+        try:
+            active = _ensure_session(session_id, kwargs, opening=turn)
+            with adapter_lock:
+                if turns.get(session_id) is turn and active is not None and _adapters.get(session_id) is active:
+                    turn.started = time.monotonic()
+        finally:
+            with adapter_lock:
+                starting.remove(session_id)
+                adapter_lock.notify_all()
 
     def on_session_end(**kwargs: Any) -> None:
         """Hermes also ends interrupted turns here, without post_llm_call."""
-        turn_id = _turn_id(kwargs)
         with adapter_lock:
-            session_id = _session_key_locked(kwargs)
-            turn = turns.get(session_id)
-            if turn and (not turn_id or turn.turn_id == turn_id):
-                del turns[session_id]
+            key = kwargs.get("session_id")
+            if not isinstance(key, str) or key not in turns:
+                return
+            session_id = _session_key_locked(kwargs, terminal=True)
+            turns.pop(session_id, None)
 
     def post_llm_call(**kwargs: Any) -> None:
-        turn_id = _turn_id(kwargs)
         with adapter_lock:
-            session_id = _session_key_locked(kwargs)
-            turn = turns.get(session_id)
-            if turn and turn_id and turn.turn_id != turn_id:
-                return  # A delayed completion cannot consume a newer turn.
-            if not turn and turn_id and session_id in _adapters:
+            session_id = _session_key_locked(kwargs, terminal=True)
+            if not session_id:
                 return
-            turns.pop(session_id, None)
+            turn = turns.pop(session_id, None)
+            adapter_for_session = _adapters.get(session_id) if turn and turn.started is not None else None
         # A legacy host or a session rotated mid-turn may supply only a
         # completion. Preserve its check-in without opening a tool route.
-        adapter_for_session = _ensure_session(session_id, kwargs)
+        if adapter_for_session is None:
+            adapter_for_session = _ensure_session(session_id, kwargs)
         if adapter_for_session is None or not enable_turn_checkin:
             return
         afferents = (turn or _Turn("")).afferents()
@@ -647,13 +682,7 @@ def register(
             if not session_id:
                 return None
             if success is not None:
-                turn = turns[session_id]
-                turn.calls += 1
-                if not success:
-                    turn.errors += 1
-                duration = kwargs.get("duration_ms")
-                if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
-                    turn.ms += float(duration)
+                turns[session_id].count(success, kwargs.get("duration_ms"))
             return _adapters.get(session_id)
 
     def pre_tool_call(**kwargs: Any) -> Optional[dict[str, str]]:
