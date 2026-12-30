@@ -35,6 +35,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -368,25 +369,32 @@ def register(
     links = session_links if session_links is not None else SessionLinks(_default_links_path())
     lookup = session_lookup or _default_session_lookup
     turns: dict[str, _Turn] = {}
+    # After a hook timeout Hermes may skip starts but still send completions.
+    # Suppress recent duplicates locally without treating a completion as a start.
+    closed_turns: dict[str, deque[str]] = {}
     if adapter is not None:
         def factory() -> Any:
             return adapter
     else:
         factory = adapter_factory or _build_default_adapter
 
+    def _remember_closed(session_id: str, turn_id: str) -> None:
+        if turn_id:
+            closed_turns.setdefault(session_id, deque(maxlen=32)).append(turn_id)
+
     def _session_key_locked(
-        kwargs: dict[str, Any], *, tool: bool = False, terminal: bool = False,
+        kwargs: dict[str, Any], *, tool: bool = False, terminal: bool = False, opening: bool = False,
     ) -> str:
         """Reject conflicting lifecycle evidence, including later unlabelled tools."""
         key = kwargs.get("session_id")
         if not isinstance(key, str) or not key.strip():
             return ""
         turn = turns.get(key)
+        if (terminal or opening) and _turn_id(kwargs) in closed_turns.get(key, ()):
+            return ""
         if terminal:
             # Discard stale events before interpreting their role hints.
             if turn and turn.turn_id != _turn_id(kwargs):
-                return ""
-            if not turn and _turn_id(kwargs) and key in _adapters:
                 return ""
         if tool:
             if not turn or not turn.turn_id or turn.turn_id != _turn_id(kwargs):
@@ -409,6 +417,8 @@ def register(
             platform and (candidate is not None or initial_platform)
             and (platform == "subagent") != known_role
         ):
+            if terminal and not turn:
+                return ""  # An unmatched completion cannot retire the owner.
             # No caller, including the parent, can safely use this route.
             if isinstance(candidate, UnitaresAdapter):
                 try:
@@ -420,6 +430,7 @@ def register(
             _adapters.pop(key, None)
             child_sessions.discard(key)
             turns.pop(key, None)
+            closed_turns.pop(key, None)
         return "" if key in ambiguous else key
 
     def _run_guarded(
@@ -591,6 +602,7 @@ def register(
             _adapters.pop(session_id, None)
             child_sessions.discard(session_id)
             turns.pop(session_id, None)
+            closed_turns.pop(session_id, None)
         try:
             if isinstance(adapter_for_session, UnitaresAdapter):
                 if pending_release is not None:
@@ -617,7 +629,7 @@ def register(
     def pre_llm_call(**kwargs: Any) -> None:
         turn = _Turn(_turn_id(kwargs))
         with adapter_lock:
-            session_id = _session_key_locked(kwargs)
+            session_id = _session_key_locked(kwargs, opening=True)
             if not session_id or session_id in retiring:
                 return
             current = turns.get(session_id)
@@ -625,6 +637,8 @@ def register(
                 if session_id in starting or (turn.turn_id and current.started is not None):
                     return  # Repeated start for the same foreground turn.
                 turn.counts_complete = current.counts_complete
+            elif current:
+                _remember_closed(session_id, current.turn_id)
             # Replace even on missing IDs or failed onboarding. Hermes can
             # abandon a timed-out hook while its worker is still running.
             turns[session_id] = turn
@@ -652,15 +666,21 @@ def register(
             if not isinstance(key, str) or key not in turns:
                 return
             session_id = _session_key_locked(kwargs, terminal=True)
-            turns.pop(session_id, None)
+            if session_id:
+                _remember_closed(session_id, turns.pop(session_id).turn_id)
 
     def post_llm_call(**kwargs: Any) -> None:
         with adapter_lock:
             session_id = _session_key_locked(kwargs, terminal=True)
             if not session_id:
                 return
+            if session_id in retired or session_id in retiring:
+                return
             turn = turns.pop(session_id, None)
-            adapter_for_session = _adapters.get(session_id) if turn and turn.started is not None else None
+            _remember_closed(session_id, _turn_id(kwargs))
+            adapter_for_session = _adapters.get(session_id)
+            if getattr(adapter_for_session, "session_id", None) != session_id:
+                adapter_for_session = None
         # A legacy host or a session rotated mid-turn may supply only a
         # completion. Preserve its check-in without opening a tool route.
         if adapter_for_session is None:

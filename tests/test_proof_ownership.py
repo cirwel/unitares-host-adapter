@@ -259,6 +259,41 @@ def test_hermes_foreign_terminal_cannot_retire_the_foreground_turn(terminal, met
     assert transport.calls[-1][0] == "record_result"
 
 
+def test_hermes_skipped_starts_preserve_checkins_without_reopening_tools():
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
+    owner = dict(session_id="same", turn_id="observed")
+    ctx.pre_llm_call(**owner)
+    ctx.post_llm_call(**owner)
+    # Hermes may suppress pre_llm_call across sessions after a callback timeout.
+    for turn_id in ("missed-1", "missed-2"):
+        turn = dict(session_id="same", turn_id=turn_id)
+        ctx.post_tool_call(**turn, tool_name="uncorrelated")
+        ctx.post_llm_call(**turn)
+        ctx.on_session_end(**turn)
+        ctx.post_llm_call(**turn)
+    ctx.post_llm_call(**owner)
+    assert [name for name, _ in transport.calls] == ["onboard", "sync_state", "sync_state", "sync_state"]
+    for _, arguments in transport.calls[2:]:
+        assert "sensor_data" not in arguments
+        assert arguments["client_session_id"] == "proof-1"
+
+
+def test_hermes_interrupted_and_replaced_turns_cannot_replay_after_completion():
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
+    ctx.pre_llm_call(session_id="same", turn_id="old")
+    ctx.pre_llm_call(session_id="same", turn_id="interrupted")
+    ctx.on_session_end(session_id="same", turn_id="interrupted", interrupted=True)
+    for turn_id in ("old", "interrupted"):
+        ctx.post_llm_call(session_id="same", turn_id=turn_id)
+        ctx.pre_llm_call(session_id="same", turn_id=turn_id)
+        ctx.post_tool_call(session_id="same", turn_id=turn_id, tool_name="late")
+    assert [name for name, _ in transport.calls] == ["onboard"]
+
+
 def test_hermes_invalid_duration_cannot_break_turn_reporting():
     ctx = Hooks()
     transport = Transport()

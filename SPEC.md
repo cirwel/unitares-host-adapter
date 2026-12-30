@@ -154,7 +154,11 @@ In that case omit the lineage declaration.
 Omit the three tool measurements when there is no identified start, onboarding
 fails, or a matching tool arrives before the start hook finishes. Preserve
 the turn check-in and any measured wall time. An observed turn with no tools
-reports zero calls and errors.
+reports zero calls and errors. Hermes can temporarily skip start hooks after
+a timeout. When no turn is active, an unseen foreground completion still
+reports a check-in. The binding remembers the last 32 closed or replaced turn
+IDs per session to discard delayed repeats. The host must order older events
+and must never reuse a turn ID.
 
 Hermes runs async adapter methods on a helper thread.
 Any custom check must remain valid there.
