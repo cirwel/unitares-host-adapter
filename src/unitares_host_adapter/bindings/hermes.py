@@ -518,6 +518,14 @@ def register(
         parent_uuid, spawn_reason, parent_session = _lineage_for(
             session_id, platform, kwargs.get("parent_session_id") or initial_parent
         )
+        if spawn_reason == "compaction":
+            # The host has ended this binding, even if Core omitted its UUID
+            # or the next mint fails. Never retire a replacement by label.
+            with adapter_lock:
+                predecessor = _adapters.get(parent_session)
+            if predecessor is not None:
+                parent_uuid = getattr(predecessor, "agent_uuid", None)
+                _retire(parent_session, expected_adapter=predecessor)
         lineage: dict[str, Any] = {}
         if parent_uuid and spawn_reason:
             lineage = {"parent_agent_id": parent_uuid, "spawn_reason": spawn_reason}
@@ -535,9 +543,6 @@ def register(
             "onboard",
             _onboard,
         )
-        if spawn_reason == "compaction" and parent_session:
-            # The host has ended the predecessor, even if the successor's mint failed.
-            _retire(parent_session, expected_uuid=parent_uuid)
         if not ok:
             return None
         links.set(session_id, getattr(adapter_for_session, "agent_uuid", None))
@@ -554,8 +559,6 @@ def register(
         parent_session = str(info.get("parent_session_id") or parent_hint or "")
         if parent_session and parent_session != session_id:
             parent_uuid = links.get(parent_session)
-            if not parent_uuid:
-                return None, None, parent_session
             if platform == "subagent":
                 return parent_uuid, "subagent", parent_session
             if info.get("parent_end_reason") == "compression":
@@ -568,13 +571,13 @@ def register(
             return own_uuid, "explicit", session_id
         return None, None, ""
 
-    def _retire(session_id: str, *, expected_uuid: str | None = None) -> None:
+    def _retire(session_id: str, *, expected_adapter: Any = None) -> None:
         """Release presence and drop the adapter for a Hermes session; never raises."""
         with adapter_lock:
             if session_id in retiring or session_id in ambiguous:
                 return
             adapter_for_session = _adapters.get(session_id)
-            if expected_uuid and getattr(adapter_for_session, "agent_uuid", None) != expected_uuid:
+            if expected_adapter is not None and adapter_for_session is not expected_adapter:
                 return
             pending_release = None
             if isinstance(adapter_for_session, UnitaresAdapter):
@@ -621,6 +624,7 @@ def register(
             if current and current.turn_id == turn.turn_id:
                 if session_id in starting or (turn.turn_id and current.started is not None):
                     return  # Repeated start for the same foreground turn.
+                turn.counts_complete = current.counts_complete
             # Replace even on missing IDs or failed onboarding. Hermes can
             # abandon a timed-out hook while its worker is still running.
             turns[session_id] = turn
@@ -707,8 +711,11 @@ def register(
         return directive.as_dict() if directive else None
 
     def post_tool_call(**kwargs: Any) -> None:
-        success = _tool_success(kwargs)
-        adapter_for_session = _tool_adapter(kwargs, success=success)
+        try:
+            success = _tool_success(kwargs)
+            adapter_for_session = _tool_adapter(kwargs, success=success)
+        except Exception:
+            return  # Malformed host telemetry must not interrupt a tool call.
         if not enable_outcomes or adapter_for_session is None:
             return None
         tool_name = kwargs.get("tool_name", "")

@@ -330,7 +330,8 @@ class PausedTransport(Transport):
         return result
 
 
-def test_hermes_late_discovery_recovery_omits_unmeasured_tool_counts():
+@pytest.mark.parametrize("retry_start", [False, True])
+def test_hermes_late_discovery_recovery_omits_unmeasured_tool_counts(retry_start):
     class RetryDiscovery(Transport):
         failed = False
 
@@ -346,9 +347,12 @@ def test_hermes_late_discovery_recovery_omits_unmeasured_tool_counts():
     turn = dict(session_id="same", turn_id="late")
     ctx.pre_llm_call(**turn)
     ctx.post_tool_call(**turn, status="error")
+    if retry_start:
+        ctx.pre_llm_call(**turn)
     ctx.post_llm_call(**turn)
     assert [name for name, _ in transport.calls] == ["onboard", "sync_state"]
-    assert "sensor_data" not in transport.calls[-1][1]
+    values = transport.calls[-1][1].get("sensor_data", {}).get("afferents", {}).get("values", {})
+    assert not any(key.startswith("turn_tool_") for key in values)
 
 
 def test_hermes_tools_during_onboarding_mark_counts_incomplete():
@@ -561,6 +565,30 @@ def test_denied_new_turn_cannot_reopen_a_retired_label_for_late_hooks():
     authorized = True
     ctx.post_llm_call(session_id="same")
     assert [name for name, _ in transport.calls] == ["onboard", "agent"]
+
+
+def test_hermes_compaction_retires_predecessor_even_without_lineage_uuid():
+    class NoUUID(Transport):
+        async def call_tool(self, name, arguments):
+            result = await super().call_tool(name, arguments)
+            result.pop("agent_uuid", None)
+            return result
+
+    ctx = Hooks()
+    transport = NoUUID()
+    rows = {"new": {"parent_session_id": "old", "parent_end_reason": "compression"}}
+    register(ctx, adapter_factory=lambda: UnitaresAdapter.for_exclusive_owner(transport),
+             session_lookup=rows.get, enable_gate=True, enable_outcomes=True, enable_ambient=True)
+    old = dict(session_id="old", turn_id="one")
+    ctx.pre_llm_call(**old)
+    ctx.post_llm_call(session_id="new", turn_id="one")
+    assert ctx.pre_tool_call(**old, tool_name="late") is None
+    ctx.post_tool_call(**old, tool_name="late")
+    assert ctx.transform_tool_result(**old, tool_name="late", result="raw") == "raw"
+    assert [name for name, _ in transport.calls] == ["onboard", "agent", "onboard", "sync_state"]
+    assert transport.calls[1][1]["client_session_id"] == "proof-1"
+    assert "parent_agent_id" not in transport.calls[2][1]
+    assert transport.calls[3][1]["client_session_id"] == "proof-3"
 
 
 def test_failed_compaction_mint_still_retires_the_ended_predecessor():

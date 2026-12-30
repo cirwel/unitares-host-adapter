@@ -147,7 +147,9 @@ An untagged terminal cannot close an identified turn. An unmatched tool
 callback has no governance effect and Hermes continues normally. This also
 applies when turn IDs are absent, onboarding fails, or compaction changes
 the session ID mid-turn. A completion can still report the turn under the
-new session. Tools require a fresh turn start there.
+new session. Tools require a fresh turn start there. When Hermes confirms
+compression, retire the old binding even when Core omitted its agent UUID.
+In that case omit the lineage declaration.
 
 Omit the three tool measurements when there is no identified start, onboarding
 fails, or a matching tool arrives before the start hook finishes. Preserve
