@@ -330,6 +330,47 @@ class PausedTransport(Transport):
         return result
 
 
+def test_hermes_late_discovery_recovery_omits_unmeasured_tool_counts():
+    class RetryDiscovery(Transport):
+        failed = False
+
+        async def list_tools(self):
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("discovery unavailable")
+            return await super().list_tools()
+
+    ctx = Hooks()
+    transport = RetryDiscovery()
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
+    turn = dict(session_id="same", turn_id="late")
+    ctx.pre_llm_call(**turn)
+    ctx.post_tool_call(**turn, status="error")
+    ctx.post_llm_call(**turn)
+    assert [name for name, _ in transport.calls] == ["onboard", "sync_state"]
+    assert "sensor_data" not in transport.calls[-1][1]
+
+
+def test_hermes_tools_during_onboarding_mark_counts_incomplete():
+    ctx = Hooks()
+    transport = PausedTransport("onboard")
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
+    turn = dict(session_id="same", turn_id="slow")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        mint = pool.submit(ctx.pre_llm_call, **turn)
+        try:
+            assert transport.entered.wait(3)
+            ctx.post_tool_call(**turn, status="error")
+        finally:
+            transport.resume.set()
+        mint.result(timeout=5)
+    ctx.post_tool_call(**turn, status="ok")
+    ctx.post_llm_call(**turn)
+    assert [name for name, _ in transport.calls] == ["onboard", "record_result", "sync_state"]
+    values = transport.calls[-1][1].get("sensor_data", {}).get("afferents", {}).get("values", {})
+    assert not any(key.startswith("turn_tool_") for key in values)
+
+
 def test_hermes_interrupted_during_onboarding_cannot_reactivate_tool_hooks():
     ctx = Hooks()
     transport = PausedTransport("onboard")

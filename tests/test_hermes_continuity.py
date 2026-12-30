@@ -239,11 +239,19 @@ def test_turn_checkin_carries_numeric_tool_counts_and_resets(tmp_path: Path) -> 
     for secret in ("TOPSECRET", "PRIVATEPATH", "/etc/secret", "terminal", "read_file"):
         assert secret not in repr(checkin)
 
-    ctx.hooks["pre_llm_call"](session_id="s1", model="m", platform="cli")
-    ctx.hooks["post_llm_call"](session_id="s1", assistant_response="again", model="m", platform="cli")
+    ctx.hooks["pre_llm_call"](session_id="s1", turn_id="second", model="m", platform="cli")
+    ctx.hooks["post_llm_call"](session_id="s1", turn_id="second", assistant_response="again", model="m", platform="cli")
     second = [e for e in adapters[0].events if e[0] == "checkin"][-1][2]["afferents"]
     assert second["turn_tool_calls"] == 0
     assert second["turn_tool_errors"] == 0
+
+
+def test_legacy_turn_keeps_wall_time_without_claiming_zero_tools(tmp_path: Path) -> None:
+    ctx, adapters, _ = _setup(tmp_path)
+    ctx.hooks["pre_llm_call"](session_id="s1")
+    ctx.hooks["post_tool_call"](session_id="s1", tool_name="ignored", status="error")
+    ctx.hooks["post_llm_call"](session_id="s1")
+    assert set(adapters[0].events[-1][2]["afferents"]) == {"turn_wall_ms"}
 
 
 def test_default_post_tool_call_makes_no_network_call(tmp_path: Path) -> None:
@@ -304,7 +312,8 @@ def test_rotation_mid_turn_does_not_transfer_tool_eligibility(tmp_path: Path) ->
     ctx.hooks["post_llm_call"](session_id="new", turn_id="turn")
     assert _start_kwargs(adapters[1])["spawn_reason"] == "compaction"
     assert adapters[0].released == 1
-    assert adapters[1].events[-1][2]["afferents"]["turn_tool_calls"] == 0
+    assert adapters[1].events[-1][0] == "checkin"
+    assert not adapters[1].events[-1][2]["afferents"]
 
 
 def test_in_place_compaction_keeps_identity(tmp_path: Path) -> None:

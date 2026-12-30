@@ -302,6 +302,7 @@ class _Turn:
 
     turn_id: str
     started: float | None = None
+    counts_complete: bool = True
     calls: int = 0
     errors: int = 0
     ms: float = 0.0
@@ -318,13 +319,11 @@ class _Turn:
                 self.ms = total
 
     def afferents(self) -> dict[str, float]:
-        values = {
-            "turn_tool_calls": self.calls,
-            "turn_tool_errors": self.errors,
-            "turn_tool_ms": round(self.ms),
-        }
-        if self.started is not None:
-            values["turn_wall_ms"] = round((time.monotonic() - self.started) * 1000)
+        if self.started is None:
+            return {}
+        values: dict[str, float] = {"turn_wall_ms": round((time.monotonic() - self.started) * 1000)}
+        if self.turn_id and self.counts_complete:
+            values.update(turn_tool_calls=self.calls, turn_tool_errors=self.errors, turn_tool_ms=round(self.ms))
         return values
 
 
@@ -390,7 +389,7 @@ def register(
             if not turn and _turn_id(kwargs) and key in _adapters:
                 return ""
         if tool:
-            if not turn or turn.started is None or not turn.turn_id or turn.turn_id != _turn_id(kwargs):
+            if not turn or not turn.turn_id or turn.turn_id != _turn_id(kwargs):
                 return ""
         platform = kwargs.get("platform")
         candidate = _adapters.get(key)
@@ -399,6 +398,11 @@ def register(
                 candidate._require_owner()
             except OwnershipRequired:
                 return ""
+        if tool and turn and turn.started is None:
+            # The host can resume while a timed-out start hook is still
+            # running. Partial observations must not look like a clean turn.
+            turn.counts_complete = False
+            return ""
         initial_platform, _ = startup.get(key, ("", ""))
         known_role = key in child_sessions or initial_platform == "subagent"
         if key == kwargs.get("parent_session_id") or (
@@ -659,7 +663,7 @@ def register(
             adapter_for_session = _ensure_session(session_id, kwargs)
         if adapter_for_session is None or not enable_turn_checkin:
             return
-        afferents = (turn or _Turn("")).afferents()
+        afferents = turn.afferents() if turn else {}
         _run_guarded(
             session_id,
             "turn_checkin",

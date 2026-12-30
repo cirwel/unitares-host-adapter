@@ -149,6 +149,11 @@ applies when turn IDs are absent, onboarding fails, or compaction changes
 the session ID mid-turn. A completion can still report the turn under the
 new session. Tools require a fresh turn start there.
 
+Omit the three tool measurements when there is no identified start, onboarding
+fails, or a matching tool arrives before the start hook finishes. Preserve
+the turn check-in and any measured wall time. An observed turn with no tools
+reports zero calls and errors.
+
 Hermes runs async adapter methods on a helper thread.
 Any custom check must remain valid there.
 

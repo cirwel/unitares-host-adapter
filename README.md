@@ -317,6 +317,8 @@ and annotations only for the exact `session_id` and nonblank `turn_id` opened
 by a successful foreground `pre_llm_call`. A tool callback cannot onboard.
 Unmatched tools run unchanged, without a governance gate. Hosts without turn
 IDs retain turn reporting but lose tool counts and per-tool governance.
+The adapter omits tool totals when it cannot observe the whole turn, including
+when onboarding finishes after the first matching tool callback.
 
 Use this binding only when Hermes distinguishes foreground callers and gives
 each turn a fresh ID. A `task_id` alone cannot select a session. If a fork
