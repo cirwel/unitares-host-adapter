@@ -91,6 +91,54 @@ This spec uses **binding** or **host adapter** for code in this package. Some ho
 
 Direct MCP configuration is a separate surface: it makes UNITARES tools visible to the host, but it does not create automatic session lifecycle hooks unless the host adapter/plugin layer also runs.
 
+## Caller ownership
+
+The host MUST keep each adapter and its proof private to one live owner.
+Choose the ownership policy when constructing the adapter in trusted code.
+Never accept the policy or the proof from a model, request body or tool argument.
+
+- `UnitaresAdapter.for_exclusive_owner(transport)` requires an exclusive
+  dispatch channel for the adapter's whole lifetime. A worker can serve many
+  agents. A worker PID or MCP connection alone cannot establish exclusivity.
+- On shared hosts, construct one adapter per owner with `owns_execution`.
+  The synchronous callback must verify the current dispatch against a fixed
+  host-issued execution handle and confirm that the owner is still live.
+  Never infer ownership from an inherited context, conversation ID, session
+  header, caller-supplied label, or the fact that a parent is running.
+  If the host cannot distinguish callers, leave the route disabled.
+- An absent, failed or non-true check raises `OwnershipRequired` before
+  dispatch. The proof property returns `None` and best-effort presence release
+  returns `False`. A foreign call cannot retire the real owner's adapter.
+  The host must stop new dispatches and end the session while it still owns
+  the adapter. A closed adapter or a copy inherited by a fork cannot be reused.
+- A verified caller may still use a fresh adapter without automatic binding.
+  Once onboarding starts, incomplete or ambiguous onboarding prevents fallback
+  to proofless writes. Discovery may be retried for the same owner. Loss of
+  ownership during a dispatched mint prevents accepting its reply.
+  Closing cannot retract an operation already handed to the transport.
+- A governed child needs its own adapter and fresh onboarding. The parent's
+  UUID may identify lineage only. No proof travels with that declaration.
+
+Hermes trusts its lifecycle hook source to distinguish active sessions within
+one registration. Missing or invalid session IDs skip governance while Hermes
+continues processing. A `task_id` cannot select a session. If the host
+identifies a session as its own parent or switches an active label between
+parent and subagent, the registration disables that route for all callers.
+Use a factory that returns a fresh adapter for each owner. Each registration
+reserves the adapter before onboarding. It verifies the owner and closes the
+local binding before attempting a best-effort presence release. Hooks during
+retirement are ignored.
+After reset or finalization, only a new `pre_llm_call` can reopen that label.
+The host must keep concurrent agents distinct and finish old callbacks before
+reusing a session ID. When all hook metadata is identical the adapter cannot
+detect sharing. Do not register the binding on such a host.
+Hermes runs async adapter methods on a helper thread.
+Any custom check must remain valid there.
+
+The OpenAI proxy has a single observer for its own requests and never assigns
+its proof to downstream agents. Stopping the worker retires its adapter.
+Construct a fresh proxy with a new adapter and HTTP client for a new lifetime.
+
 ## Session lifecycle
 
 Bindings SHOULD also wire these lifecycle events when the host exposes them:

@@ -292,16 +292,15 @@ def test_outcome_hook_omits_raw_error_messages() -> None:
     assert "private-token" not in repr(adapter.events[-1])
 
 
-def test_tool_hooks_can_fall_back_to_task_id_when_session_id_missing() -> None:
+def test_tool_hooks_skip_governance_without_a_host_session() -> None:
     ctx = FakeCtx()
     adapter = FakeAdapter()
     register(ctx, adapter=adapter, enable_gate=True)
 
     block = ctx.hooks["pre_tool_call"](task_id="task-only", tool_name="Bash", args={"command": "x"})
 
-    assert block == {"action": "block", "message": "blocked by test"}
-    assert [event[0] for event in adapter.events] == ["on_session_start", "gate"]
-    assert adapter.events[0][1] == ("task-only",)
+    assert block is None
+    assert adapter.events == []
 
 
 def test_unassessed_receipts_never_open_the_session_circuit(caplog) -> None:
@@ -327,7 +326,7 @@ def test_unassessed_receipts_never_open_the_session_circuit(caplog) -> None:
 
     ctx = FakeCtx()
     transport = RecordingTransport()
-    register(ctx, adapter=UnitaresAdapter(transport), enable_gate=True)
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_gate=True)
     ctx.hooks["pre_llm_call"](session_id="unassessed", model="m", platform="cli")
     for _ in range(4):
         ctx.hooks["post_llm_call"](session_id="unassessed", assistant_response="response")

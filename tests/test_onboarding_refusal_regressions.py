@@ -49,7 +49,7 @@ class Context:
 ])
 async def test_onboarding_failure_does_not_commit_or_remint(response):
     transport = ScriptedTransport(response)
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     for _ in range(2):
         with pytest.raises(ValueError):
             await adapter.on_session_start("host")
@@ -64,7 +64,7 @@ async def test_onboarding_nested_proof_is_bound_after_success():
     transport = ScriptedTransport({"success": True, "raw_governance": {
         "client_session_id": "proof", "agent_uuid": "uuid"
     }}, {"action": "proceed"})
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     await adapter.on_session_start("host")
     await adapter.checkin("test")
     assert adapter.session_id == "host"
@@ -87,7 +87,7 @@ async def test_onboarding_nested_proof_is_bound_after_success():
      "raw_governance": {"action_summary": {"action": "pause"}}},
 ])
 async def test_explicit_policy_or_refusal_is_not_a_receipt_or_approval(response):
-    adapter = UnitaresAdapter(ScriptedTransport({}, response))
+    adapter = UnitaresAdapter.for_exclusive_owner(ScriptedTransport({}, response))
     verdict = await adapter.checkin("test")
     assert isinstance(verdict, Verdict)
     assert verdict.blocks
@@ -100,14 +100,14 @@ async def test_nested_error_cannot_become_an_unassessed_receipt():
     response = {"success": True, "assessor": "none", "checkpoint": {"status": "accepted"},
                 "raw_governance": {"success": False, "error": "failed"}}
     with pytest.raises(ValueError):
-        await UnitaresAdapter(ScriptedTransport({}, response)).checkin("test")
+        await UnitaresAdapter.for_exclusive_owner(ScriptedTransport({}, response)).checkin("test")
 
 
 def test_refusal_reaches_hermes_gate_with_a_bound_session():
     transport = ScriptedTransport(
         {"client_session_id": "proof"}, {"success": True, "refused": True, "action": "proceed"}
     )
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     ctx = Context()
     register(ctx, adapter=adapter, enable_gate=True, session_links=SessionLinks(None),
              session_lookup=lambda _: None)
@@ -118,7 +118,7 @@ def test_refusal_reaches_hermes_gate_with_a_bound_session():
 
 def test_failed_onboarding_hermes_hooks_fail_open_without_unbound_calls_or_links():
     transport = ScriptedTransport({"success": True, "agent_uuid": "uuid"})
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     links = SessionLinks(None)
     ctx = Context()
     register(ctx, adapter=adapter, enable_gate=True, session_links=links, session_lookup=lambda _: None)
@@ -140,7 +140,7 @@ def test_failed_onboarding_hermes_hooks_fail_open_without_unbound_calls_or_links
 def test_explicit_block_survives_error_at_actual_hermes_gate(response):
     transport = ScriptedTransport({"client_session_id": "proof"}, response)
     ctx = Context()
-    register(ctx, adapter=UnitaresAdapter(transport), enable_gate=True,
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_gate=True,
              session_links=SessionLinks(None), session_lookup=lambda _: None)
     result = ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read")
     assert result["action"] == "block"
@@ -156,7 +156,7 @@ def test_explicit_block_survives_error_at_actual_hermes_gate(response):
 ])
 def test_indeterminate_error_still_fails_open_at_hermes_gate(response):
     ctx = Context()
-    register(ctx, adapter=UnitaresAdapter(ScriptedTransport({"client_session_id": "proof"}, response)),
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(ScriptedTransport({"client_session_id": "proof"}, response)),
              enable_gate=True, session_links=SessionLinks(None), session_lookup=lambda _: None)
     assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read") is None
 
@@ -186,7 +186,7 @@ async def test_interleaved_discovery_mints_same_session_only_once():
             return self.onboard
 
     transport = InterleavedTransport()
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     tasks = [asyncio.create_task(adapter.on_session_start("host")) for _ in range(2)]
     await asyncio.wait_for(transport.both_discovering.wait(), 1)
     transport.continue_discovery.set()
@@ -216,7 +216,7 @@ async def test_discovery_failure_does_not_reserve_onboarding():
             return await super().list_tools()
 
     transport = FlakyDiscovery()
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     with pytest.raises(RuntimeError, match="offline"):
         await adapter.on_session_start("host")
     await adapter.on_session_start("host")
@@ -233,7 +233,7 @@ def test_concurrent_hermes_hooks_share_one_adapter_and_mint():
     adapters = []
 
     def factory():
-        adapters.append(UnitaresAdapter(transport))
+        adapters.append(UnitaresAdapter.for_exclusive_owner(transport))
         if len(adapters) == 1:
             first_factory.set()
             assert release_factory.wait(2)
@@ -281,7 +281,7 @@ def test_hermes_inflight_contention_does_not_trip_failure_circuit():
 
     transport = WaitingTransport()
     ctx = Context()
-    register(ctx, adapter=UnitaresAdapter(transport), session_links=SessionLinks(None),
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), session_links=SessionLinks(None),
              session_lookup=lambda _: None)
     with ThreadPoolExecutor(max_workers=4) as pool:
         first = pool.submit(ctx.hooks["pre_llm_call"], session_id="host")
@@ -309,7 +309,7 @@ def test_hermes_inflight_contention_does_not_trip_failure_circuit():
     {"success": False, "action": "pause", "raw_governance": {"action": "reject"}},
 ])
 def test_hermes_gate_blocks_most_restrictive_action_in_error_envelope(response):
-    adapter = UnitaresAdapter(ScriptedTransport({"client_session_id": "proof"}, response))
+    adapter = UnitaresAdapter.for_exclusive_owner(ScriptedTransport({"client_session_id": "proof"}, response))
     ctx = Context()
     register(ctx, adapter=adapter, enable_gate=True, session_links=SessionLinks(None),
              session_lookup=lambda _: None)
@@ -322,7 +322,7 @@ def test_successful_final_proceed_still_outranks_nested_advisory_pause():
     response = {"success": True, "action_summary": {"action": "proceed"},
                 "raw_governance": {"verdict": "pause"}}
     ctx = Context()
-    register(ctx, adapter=UnitaresAdapter(ScriptedTransport({"client_session_id": "proof"}, response)),
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(ScriptedTransport({"client_session_id": "proof"}, response)),
              enable_gate=True, session_links=SessionLinks(None), session_lookup=lambda _: None)
     assert ctx.hooks["pre_tool_call"](session_id="host", tool_name="Read") is None
 
@@ -351,7 +351,7 @@ async def test_cancellation_before_or_after_dispatch_preserves_mint_safety(cance
             return self.onboard
 
     transport = CancelTransport()
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     task = asyncio.create_task(adapter.on_session_start("host"))
     await asyncio.wait_for(transport.entered.wait(), 1)
     if cancel_during_dispatch:
@@ -384,7 +384,7 @@ def test_hermes_true_discovery_failures_still_open_the_circuit(caplog):
 
     transport = BrokenDiscovery()
     ctx = Context()
-    register(ctx, adapter=UnitaresAdapter(transport), session_links=SessionLinks(None),
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), session_links=SessionLinks(None),
              session_lookup=lambda _: None)
     for _ in range(4):
         assert ctx.hooks["pre_llm_call"](session_id="host") is None
@@ -399,7 +399,7 @@ def test_hermes_ambiguous_dispatch_is_a_failure_and_never_remints(caplog):
             raise ConnectionError("response lost after dispatch")
 
     transport = DisconnectedTransport({})
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     ctx = Context()
     register(ctx, adapter=adapter, enable_gate=True, session_links=SessionLinks(None),
              session_lookup=lambda _: None)

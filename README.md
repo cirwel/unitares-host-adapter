@@ -282,6 +282,41 @@ These reports make runtime activity visible to the operator. They do not establi
 
 ## Library delivery modes
 
+### Choosing who can use a binding
+
+**Migration for direct Python clients.** A plain `UnitaresAdapter(transport)`
+now refuses governance calls. If your host gives each live caller a private
+channel that no other agent can reach, create a fresh adapter on that channel
+and retire it when the caller exits.
+
+```python
+adapter = UnitaresAdapter.for_exclusive_owner(transport)
+await adapter.on_session_start(host_session_id)
+try:
+    await adapter.checkin("turn completed")
+finally:
+    await adapter.on_session_end(host_session_id)
+```
+
+If a host shares a worker, keep each adapter in the trusted host and supply
+`UnitaresAdapter(transport, owns_execution=check_owner)` for each live caller.
+The host's synchronous `check_owner()` must verify the caller of **this call**
+against the owner of that adapter. Only a literal `True` authorizes use.
+See [the ownership contract](SPEC.md#caller-ownership) for the checks required.
+
+When a parent and its children look identical to the host, keep all protected
+operations off that shared route, including the parent's calls. A separate
+parent-only route can report the parent's assessment of a child's work.
+The HTTP shim provides transport continuity only.
+
+Hermes uses its own adapter per host session. Hooks with only a `task_id`
+now skip governance, including optional tool gates. Only enable the binding
+on hosts that supply a distinct `session_id` for each caller. Conflicting
+parent and child roles disable that session for the rest of the registration.
+The OpenAI proxy continues to report observations under its own process identity.
+
+### Delivery options
+
 | Mode | Who initiates | When it fires | Default depth |
 |---|---|---|---|
 | **Explicit** | Agent (via MCP tool call) | When the agent asks | `auto` |

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import os
 import re
 import threading
-from typing import Any, Optional, Protocol
+from collections.abc import Awaitable, Callable
+from typing import Any, Optional, Protocol, Self
 
 from unitares_host_adapter.types import (
     AnnotatedResult,
@@ -38,11 +41,16 @@ class OnboardingInProgress(ValueError):
     """Another caller owns an in-flight onboarding attempt, not a failure."""
 
 
+class OwnershipRequired(PermissionError):
+    """The host has not established a live, exclusive caller for this operation."""
+
+
 class UnitaresAdapter:
     """Adapter that exposes UNITARES governance as three delivery modes.
 
-    Typical lifetime: one instance per host session. Construct with an MCPTransport
-    already connected to a UNITARES governance MCP (e.g. http://127.0.0.1:8767/mcp/).
+    Use one instance per live owner. On shared hosts, ``owns_execution`` must
+    synchronously verify that this dispatch belongs to that exact owner.
+    Without a trusted check, governance calls are disabled by default.
 
     For host-specific wiring, import from unitares_host_adapter.bindings.<host>.
     """
@@ -53,17 +61,17 @@ class UnitaresAdapter:
         *,
         agent_label: Optional[str] = None,
         model_type: str = "host-adapter",
+        owns_execution: Callable[[], bool] | None = None,
     ) -> None:
         self._transport = transport
+        self._owns_execution = owns_execution
+        self._owner_pid = os.getpid()
+        self._closed = False
+        self._owner_session: str | None = None
         self._agent_label = agent_label
         self._model_type = model_type
         self._session_id: Optional[str] = None
-        # Governance-issued continuity proof, captured from onboard. Echoed on
-        # every later call so the host's calls form ONE trajectory. Distinct
-        # from `_session_id` (the host's own session id): under the strict
-        # identity gate a call without this resolves by transport fingerprint
-        # and lands on a sibling identity (or is refused), so onboarding alone
-        # is not enough — the proof must be threaded through.
+        # The host session labels this lifetime. Only Core issues the proof.
         self._client_session_id: Optional[str] = None
         self._agent_uuid: Optional[str] = None
         # A returned but unusable response may follow a successful mint. Do not
@@ -75,18 +83,73 @@ class UnitaresAdapter:
         self._available_tools: Optional[set[str]] = None
         self._unassessed_disclosed: set[str] = set()
 
+    @classmethod
+    def for_exclusive_owner(
+        cls,
+        transport: MCPTransport,
+        *,
+        agent_label: str | None = None,
+        model_type: str = "host-adapter",
+    ) -> Self:
+        """Only for a private host channel dedicated to one live owner.
+
+        The host must prevent other actors from invoking this adapter. A
+        worker, connection or conversation ID alone gives no such guarantee.
+        """
+        return cls(
+            transport, agent_label=agent_label, model_type=model_type,
+            owns_execution=lambda: True,
+        )
+
+    def _require_owner(self) -> None:
+        if self._closed:
+            raise OwnershipRequired("UNITARES owner ended")
+        self._require_dispatch()
+
+    def _require_dispatch(self) -> None:
+        if os.getpid() != self._owner_pid or self._owns_execution is None:
+            raise OwnershipRequired("UNITARES requires a verified live host owner")
+        try:
+            allowed = self._owns_execution()
+        except Exception:
+            raise OwnershipRequired("UNITARES ownership check failed") from None
+        if allowed is not True:
+            if inspect.iscoroutine(allowed):
+                allowed.close()
+            raise OwnershipRequired("UNITARES ownership not confirmed")
+
     @property
     def session_id(self) -> Optional[str]:
         return self._session_id
 
     @property
     def client_session_id(self) -> Optional[str]:
+        try:
+            self._require_owner()
+        except OwnershipRequired:
+            return None
         return self._client_session_id
 
     @property
     def agent_uuid(self) -> Optional[str]:
         """UUID of the identity minted by the last ``on_session_start``, if reported."""
         return self._agent_uuid
+
+    def _reserve_session(self, session_id: str, *, fresh: bool) -> None:
+        """Claim a lifetime before a host publishes this instance in its registry.
+
+        Separate host registrations have different locks and may reuse labels.
+        Only the winning registration may drive onboarding, including retries.
+        """
+        self._require_owner()
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise OwnershipRequired("UNITARES requires a host session")
+        with self._onboard_lock:
+            if self._closed:
+                raise OwnershipRequired("UNITARES owner ended")
+            if self._owner_session is not None and (fresh or self._owner_session != session_id):
+                raise OwnershipRequired("a different session requires a separate adapter")
+            self._owner_session = session_id
 
     async def on_session_start(
         self,
@@ -108,6 +171,7 @@ class UnitaresAdapter:
         created an identity even if the response was lost. Bindings retain
         their existing fail-open behavior; a new adapter starts a new attempt.
         """
+        self._reserve_session(session_id, fresh=False)
         await self._ensure_tools(REQUIRED_LIFECYCLE_TOOLS)
         arguments: dict[str, Any] = {
             "name": self._agent_label or f"host-session:{session_id}",
@@ -121,7 +185,10 @@ class UnitaresAdapter:
         onboard_tool = self._onboard_tool()
         # Discovery can yield to another caller (or run on another event loop).
         # Atomically recheck and reserve the mint only after discovery succeeds.
+        self._require_owner()
         with self._onboard_lock:
+            if self._closed:
+                raise OwnershipRequired("UNITARES owner ended")
             if self._onboard_in_progress:
                 raise OnboardingInProgress("UNITARES onboarding is in progress")
             if self._onboard_unconfirmed:
@@ -147,7 +214,10 @@ class UnitaresAdapter:
             ):
                 raise ValueError("UNITARES onboarding response was not confirmed")
             agent_uuid = _find(raw, "agent_uuid")
+            self._require_owner()
             with self._onboard_lock:
+                if self._closed:
+                    raise OwnershipRequired("UNITARES owner ended during onboarding")
                 self._session_id = session_id
                 self._client_session_id = proof
                 self._agent_uuid = agent_uuid if isinstance(agent_uuid, str) and agent_uuid.strip() else None
@@ -159,10 +229,21 @@ class UnitaresAdapter:
                 self._onboard_in_progress = False
 
     async def on_session_end(self, session_id: str, **_: Any) -> None:
-        """Optional final check-in on session close. No-op if not supported by the host."""
-        self._session_id = None
-        self._client_session_id = None
-        self._agent_uuid = None
+        """Retire this adapter permanently, including any outstanding mint."""
+        self._retire(session_id, release=False)
+
+    def _retire(self, session_id: str, *, release: bool) -> Awaitable[bool] | None:
+        """Validate and detach synchronously. Only a fixed presence release may follow."""
+        self._require_owner()
+        with self._onboard_lock:
+            if self._closed or (self._owner_session is not None and self._owner_session != session_id):
+                raise OwnershipRequired("cannot end another host session")
+            proof = self._client_session_id
+            self._closed = True
+            self._session_id = self._client_session_id = self._agent_uuid = None
+        if release and proof and not self._release_unsupported:
+            return self._send_release(proof)
+        return None
 
     async def release_presence(self) -> bool:
         """Tell the server this identity's process has exited; ``True`` when released.
@@ -172,26 +253,32 @@ class UnitaresAdapter:
         refusal or error marks it unsupported for this adapter and returns
         ``False`` without raising. It is never retried.
         """
-        if self._release_unsupported or not self._client_session_id:
+        if self._release_unsupported or not self.client_session_id:
             return False
+        return await self._send_release()
+
+    async def _send_release(self, retiring_proof: str | None = None) -> bool:
         try:
             if self._available_tools is None:
                 self._available_tools = await self._transport.list_tools()
             available = self._available_tools
             if "agent" in available:
-                raw = await self._transport.call_tool(
-                    "agent", self._bind({"action": "release_presence"})
-                )
+                tool = "agent"
+                arguments: dict[str, Any] = {"action": "release_presence"}
             elif "use_tool" in available:
-                raw = await self._transport.call_tool(
-                    "use_tool",
-                    self._bind(
-                        {"tool_name": "agent", "arguments": {"action": "release_presence"}}
-                    ),
-                )
+                tool = "use_tool"
+                arguments = {"tool_name": "agent", "arguments": {"action": "release_presence"}}
             else:
                 self._release_unsupported = True
                 return False
+            if retiring_proof is None:
+                self._bind(arguments)
+            else:
+                self._require_dispatch()
+                arguments["client_session_id"] = retiring_proof
+            raw = await self._transport.call_tool(tool, arguments)
+        except OwnershipRequired:
+            return False
         except Exception:
             self._release_unsupported = True
             return False
@@ -201,13 +288,20 @@ class UnitaresAdapter:
         return released
 
     def _bind(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Echo the captured client_session_id into a call's arguments, if known."""
-        if self._client_session_id and "client_session_id" not in arguments:
-            arguments["client_session_id"] = self._client_session_id
+        """Recheck dispatch after discovery, immediately before transport handoff."""
+        self._require_owner()
+        with self._onboard_lock:
+            if self._closed or self._onboard_unconfirmed or "client_session_id" in arguments:
+                raise OwnershipRequired("UNITARES binding unavailable")
+            if self._client_session_id:
+                arguments["client_session_id"] = self._client_session_id
+            elif self._owner_session is not None:
+                raise OwnershipRequired("UNITARES onboarding incomplete")
         return arguments
 
     async def _ensure_tools(self, required: set[str] | frozenset[str]) -> None:
         """Fail before a write when the server omits required public tool names."""
+        self._require_owner()
         if self._available_tools is None:
             self._available_tools = await self._transport.list_tools()
         missing = sorted(set(required) - self._available_tools)
