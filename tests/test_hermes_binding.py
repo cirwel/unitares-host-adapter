@@ -70,7 +70,7 @@ def test_registers_default_hermes_lifecycle_hooks_without_tool_hooks() -> None:
     assert "pre_llm_call" in ctx.hooks
     assert "post_llm_call" in ctx.hooks
     assert "on_session_finalize" in ctx.hooks
-    assert "on_session_end" not in ctx.hooks
+    assert "on_session_end" in ctx.hooks  # turn cleanup, including interrupted turns
     assert "pre_tool_call" not in ctx.hooks
     # post_tool_call is registered by default, but only counts locally.
     assert "post_tool_call" in ctx.hooks
@@ -234,17 +234,38 @@ def test_session_finalize_is_fail_open_and_allows_a_fresh_session_adapter() -> N
     assert adapters[1].events[0][0] == "on_session_start"
 
 
+def test_background_review_tools_do_not_use_the_foreground_adapter() -> None:
+    ctx = FakeCtx()
+    adapter = FakeAdapter()
+    register(ctx, adapter=adapter, enable_gate=True, enable_ambient=True, enable_outcomes=True)
+    hooks = ctx.hooks
+    parent = dict(session_id="shared", turn_id="foreground", task_id="task")
+    # A background review has no LLM hooks and reuses the session ID.
+    fork = dict(parent, turn_id="background", tool_name="read_file")
+    hooks["pre_llm_call"](**parent)
+    assert hooks["pre_tool_call"](**fork) is None
+    hooks["post_tool_call"](**fork, status="error", duration_ms=500)
+    assert hooks["transform_tool_result"](**fork, result="raw") == "raw"
+    hooks["post_tool_call"](**parent, tool_name="terminal", status="ok", duration_ms=13)
+    hooks["post_llm_call"](**parent)
+    assert [event[0] for event in adapter.events] == ["on_session_start", "outcome_event", "checkin"]
+    assert adapter.events[1][1] == ("terminal",)
+    counts = adapter.events[-1][2]["afferents"]
+    assert (counts["turn_tool_calls"], counts["turn_tool_errors"], counts["turn_tool_ms"]) == (1, 0, 13)
+
+
 def test_tool_hooks_are_sync_and_delegate_to_adapter() -> None:
     ctx = FakeCtx()
     adapter = FakeAdapter()
     register(ctx, adapter=adapter, enable_gate=True, enable_ambient=True, enable_outcomes=True)
 
-    ctx.hooks["pre_llm_call"](session_id="s-tool", model="m", platform="cli")
+    turn = dict(session_id="s-tool", turn_id="foreground")
+    ctx.hooks["pre_llm_call"](**turn, model="m", platform="cli")
     adapter.events.clear()
 
-    block = ctx.hooks["pre_tool_call"](session_id="s-tool", tool_name="Bash", args={"command": "x"})
-    ctx.hooks["post_tool_call"](session_id="s-tool", tool_name="Bash", status="ok", error_type="", error_message="")
-    transformed = ctx.hooks["transform_tool_result"](session_id="s-tool", tool_name="Bash", args={}, result="raw")
+    block = ctx.hooks["pre_tool_call"](**turn, tool_name="Bash", args={"command": "x"})
+    ctx.hooks["post_tool_call"](**turn, tool_name="Bash", status="ok", error_type="", error_message="")
+    transformed = ctx.hooks["transform_tool_result"](**turn, tool_name="Bash", args={}, result="raw")
 
     assert block == {"action": "block", "message": "blocked by test"}
     assert transformed == "annotated result"
@@ -255,11 +276,12 @@ def test_outcome_hook_parses_error_result_when_status_is_absent() -> None:
     ctx = FakeCtx()
     adapter = FakeAdapter()
     register(ctx, adapter=adapter, enable_outcomes=True)
-    ctx.hooks["pre_llm_call"](session_id="s-outcome", model="m", platform="cli")
+    ctx.hooks["pre_llm_call"](session_id="s-outcome", turn_id="one", model="m", platform="cli")
     adapter.events.clear()
 
     ctx.hooks["post_tool_call"](
         session_id="s-outcome",
+        turn_id="one",
         tool_name="Bash",
         result='{"error": "boom"}',
     )
@@ -272,9 +294,11 @@ def test_outcome_hook_omits_raw_error_messages() -> None:
     ctx = FakeCtx()
     adapter = FakeAdapter()
     register(ctx, adapter=adapter, enable_outcomes=True)
+    ctx.hooks["pre_llm_call"](session_id="s-private-outcome", turn_id="one")
 
     ctx.hooks["post_tool_call"](
         session_id="s-private-outcome",
+        turn_id="one",
         tool_name="Bash",
         status="error",
         error_type="RuntimeError",
@@ -333,7 +357,9 @@ def test_unassessed_receipts_never_open_the_session_circuit(caplog) -> None:
     assert transport.checkins == 4
     assert caplog.records == []
 
-    assert ctx.hooks["pre_tool_call"](session_id="unassessed", tool_name="Read", args={}) is None
+    turn = dict(session_id="unassessed", turn_id="gate")
+    ctx.hooks["pre_llm_call"](**turn)
+    assert ctx.hooks["pre_tool_call"](**turn, tool_name="Read", args={}) is None
     assert transport.checkins == 5
     assert "tool gate has no effect" in caplog.text
 

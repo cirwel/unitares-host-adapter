@@ -34,6 +34,7 @@ import os
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -289,6 +290,32 @@ def _tool_success(kwargs: dict[str, Any]) -> bool:
     return True
 
 
+def _turn_id(kwargs: dict[str, Any]) -> str:
+    value = kwargs.get("turn_id")
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+@dataclass
+class _Turn:
+    """One foreground turn. Tool hooks are ineligible until onboarding finishes."""
+
+    turn_id: str
+    started: float | None = None
+    calls: int = 0
+    errors: int = 0
+    ms: float = 0.0
+
+    def afferents(self) -> dict[str, float]:
+        values = {
+            "turn_tool_calls": self.calls,
+            "turn_tool_errors": self.errors,
+            "turn_tool_ms": round(self.ms),
+        }
+        if self.started is not None:
+            values["turn_wall_ms"] = round((time.monotonic() - self.started) * 1000)
+        return values
+
+
 def register(
     ctx: Any,
     *,
@@ -310,8 +337,8 @@ def register(
     Continuity: when a Hermes session descends from another (context
     compression, resume, delegated subagent), the new identity declares
     lineage to the predecessor's UNITARES UUID instead of starting unrelated.
-    ``post_tool_call`` only counts locally; the counts ride on the next turn
-    check-in as numeric ``sensor_data.afferents`` (no extra network calls).
+    Tool hooks require the foreground session and turn IDs. By default,
+    matched calls only contribute numeric observations to the turn check-in.
     """
     # Each registration owns its registry, even when two hosts use the same keys.
     _adapters: dict[str, Any] = {}
@@ -328,46 +355,47 @@ def register(
     adapter_lock = threading.Lock()
     links = session_links if session_links is not None else SessionLinks(_default_links_path())
     lookup = session_lookup or _default_session_lookup
-    turn_counts: dict[str, dict[str, float]] = {}
-    turn_started: dict[str, float] = {}
+    turns: dict[str, _Turn] = {}
     if adapter is not None:
         def factory() -> Any:
             return adapter
     else:
         factory = adapter_factory or _build_default_adapter
 
-    def _session_key(kwargs: dict[str, Any]) -> str:
+    def _session_key_locked(kwargs: dict[str, Any], *, tool: bool = False) -> str:
         """Reject conflicting lifecycle evidence, including later unlabelled tools."""
         key = kwargs.get("session_id")
         if not isinstance(key, str) or not key.strip():
             return ""
+        if tool:
+            turn = turns.get(key)
+            if not turn or turn.started is None or not turn.turn_id or turn.turn_id != _turn_id(kwargs):
+                return ""
         platform = kwargs.get("platform")
-        with adapter_lock:
-            candidate = _adapters.get(key)
+        candidate = _adapters.get(key)
+        if isinstance(candidate, UnitaresAdapter):
+            try:
+                candidate._require_owner()
+            except OwnershipRequired:
+                return ""
+        initial_platform, _ = startup.get(key, ("", ""))
+        known_role = key in child_sessions or initial_platform == "subagent"
+        if key == kwargs.get("parent_session_id") or (
+            platform and (candidate is not None or initial_platform)
+            and (platform == "subagent") != known_role
+        ):
+            # No caller, including the parent, can safely use this route.
             if isinstance(candidate, UnitaresAdapter):
                 try:
-                    candidate._require_owner()
+                    candidate._retire(key, release=False)
                 except OwnershipRequired:
                     return ""
-            initial_platform, _ = startup.get(key, ("", ""))
-            known_role = key in child_sessions or initial_platform == "subagent"
-            if key == kwargs.get("parent_session_id") or (
-                platform and (candidate is not None or initial_platform)
-                and (platform == "subagent") != known_role
-            ):
-                # No caller, including the parent, can safely use this route.
-                if isinstance(candidate, UnitaresAdapter):
-                    try:
-                        candidate._retire(key, release=False)
-                    except OwnershipRequired:
-                        return ""
-                ambiguous.add(key)
-                startup.pop(key, None)
-                _adapters.pop(key, None)
-                child_sessions.discard(key)
-                turn_counts.pop(key, None)
-                turn_started.pop(key, None)
-            return "" if key in ambiguous else key
+            ambiguous.add(key)
+            startup.pop(key, None)
+            _adapters.pop(key, None)
+            child_sessions.discard(key)
+            turns.pop(key, None)
+        return "" if key in ambiguous else key
 
     def _run_guarded(
         session_id: str,
@@ -422,14 +450,15 @@ def register(
             _adapters[session_id] = candidate
         return candidate
 
-    def _ensure_session(kwargs: dict[str, Any], *, new_turn: bool = False) -> Any:
-        session_id = _session_key(kwargs)
+    def _ensure_session(session_id: str, kwargs: dict[str, Any], *, opening: _Turn | None = None) -> Any:
         if not session_id or session_id in open_circuits:
             return None
         with adapter_lock:
             if session_id in retiring or session_id in creating or session_id in ambiguous:
                 return None
-            if not new_turn and session_id in retired:
+            if turns.get(session_id) is not opening:
+                return None  # Superseded or closed while the hook was pending.
+            if opening is None and session_id in retired:
                 return None
             initial_platform, initial_parent = startup.get(session_id, ("", ""))
             platform = str(kwargs.get("platform") or initial_platform or "hermes")
@@ -530,8 +559,7 @@ def register(
             startup.pop(session_id, None)
             _adapters.pop(session_id, None)
             child_sessions.discard(session_id)
-        turn_counts.pop(session_id, None)
-        turn_started.pop(session_id, None)
+            turns.pop(session_id, None)
         try:
             if isinstance(adapter_for_session, UnitaresAdapter):
                 if pending_release is not None:
@@ -556,35 +584,47 @@ def register(
                 retiring.remove(session_id)
 
     def pre_llm_call(**kwargs: Any) -> None:
-        active = _ensure_session(kwargs, new_turn=True)
-        session_id = _session_key(kwargs)
-        if active is not None and session_id:
-            # After onboarding, so a first turn's wall time excludes the mint.
-            turn_started[session_id] = time.monotonic()
-        return None
+        turn = _Turn(_turn_id(kwargs))
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs)
+            if not session_id or session_id in retiring:
+                return
+            current = turns.get(session_id)
+            if current and current.started is not None and turn.turn_id and current.turn_id == turn.turn_id:
+                return  # Repeated start for the same foreground turn.
+            # Replace even on missing IDs or failed onboarding. Hermes can
+            # abandon a timed-out hook while its worker is still running.
+            turns[session_id] = turn
+        active = _ensure_session(session_id, kwargs, opening=turn)
+        with adapter_lock:
+            if turns.get(session_id) is turn and active is not None and _adapters.get(session_id) is active:
+                turn.started = time.monotonic()
 
-    def _turn_afferents(session_id: str) -> dict[str, float]:
-        counts = turn_counts.pop(session_id, None) or {}
-        started = turn_started.pop(session_id, None)
-        afferents = {
-            "turn_tool_calls": counts.get("calls", 0),
-            "turn_tool_errors": counts.get("errors", 0),
-            "turn_tool_ms": round(counts.get("ms", 0.0)),
-        }
-        if started is not None:
-            afferents["turn_wall_ms"] = round((time.monotonic() - started) * 1000)
-        return afferents
+    def on_session_end(**kwargs: Any) -> None:
+        """Hermes also ends interrupted turns here, without post_llm_call."""
+        turn_id = _turn_id(kwargs)
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs)
+            turn = turns.get(session_id)
+            if turn and (not turn_id or turn.turn_id == turn_id):
+                del turns[session_id]
 
     def post_llm_call(**kwargs: Any) -> None:
-        session_id = _session_key(kwargs)
-        adapter_for_session = _ensure_session(kwargs)
-        if adapter_for_session is None:
-            turn_counts.pop(session_id, None)
-            turn_started.pop(session_id, None)
-            return None
-        if not enable_turn_checkin:
-            return None
-        afferents = _turn_afferents(session_id)
+        turn_id = _turn_id(kwargs)
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs)
+            turn = turns.get(session_id)
+            if turn and turn_id and turn.turn_id != turn_id:
+                return  # A delayed completion cannot consume a newer turn.
+            if not turn and turn_id and session_id in _adapters:
+                return
+            turns.pop(session_id, None)
+        # A legacy host or a session rotated mid-turn may supply only a
+        # completion. Preserve its check-in without opening a tool route.
+        adapter_for_session = _ensure_session(session_id, kwargs)
+        if adapter_for_session is None or not enable_turn_checkin:
+            return
+        afferents = (turn or _Turn("")).afferents()
         _run_guarded(
             session_id,
             "turn_checkin",
@@ -599,16 +639,33 @@ def register(
         )
         return None
 
+    def _tool_adapter(kwargs: dict[str, Any], *, success: bool | None = None) -> Any:
+        # Background reviews share the session but never open a foreground
+        # turn. A tool callback cannot create a binding or select by task ID.
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs, tool=True)
+            if not session_id:
+                return None
+            if success is not None:
+                turn = turns[session_id]
+                turn.calls += 1
+                if not success:
+                    turn.errors += 1
+                duration = kwargs.get("duration_ms")
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
+                    turn.ms += float(duration)
+            return _adapters.get(session_id)
+
     def pre_tool_call(**kwargs: Any) -> Optional[dict[str, str]]:
         if not enable_gate:
             return None
-        adapter_for_session = _ensure_session(kwargs)
+        adapter_for_session = _tool_adapter(kwargs)
         if adapter_for_session is None:
             return None
         tool_name = kwargs.get("tool_name", "")
         args = kwargs.get("args", {}) or {}
         ok, directive = _run_guarded(
-            _session_key(kwargs),
+            kwargs["session_id"],
             "tool_gate",
             lambda: adapter_for_session.gate(tool_name, args),
         )
@@ -616,32 +673,12 @@ def register(
             return None
         return directive.as_dict() if directive else None
 
-    def _count_tool(**kwargs: Any) -> None:
-        """Count one finished tool call for this turn; local only, no text kept."""
-        session_id = _session_key(kwargs)
-        with adapter_lock:
-            if not session_id or session_id in retiring or session_id in retired:
-                return
-            counts = turn_counts.setdefault(session_id, {"calls": 0, "errors": 0, "ms": 0.0})
-        counts["calls"] += 1
-        if not _tool_success(kwargs):
-            counts["errors"] += 1
-        duration = kwargs.get("duration_ms")
-        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
-            counts["ms"] += float(duration)
-
     def post_tool_call(**kwargs: Any) -> None:
-        try:
-            _count_tool(**kwargs)
-        except Exception:
-            pass
-        if not enable_outcomes:
-            return None
-        adapter_for_session = _ensure_session(kwargs)
-        if adapter_for_session is None:
+        success = _tool_success(kwargs)
+        adapter_for_session = _tool_adapter(kwargs, success=success)
+        if not enable_outcomes or adapter_for_session is None:
             return None
         tool_name = kwargs.get("tool_name", "")
-        success = _tool_success(kwargs)
         details = {
             "status": kwargs.get("status") or ("ok" if success else "error"),
             "error_type": kwargs.get("error_type") or "",
@@ -650,7 +687,7 @@ def register(
             "verification_source": "hook_observation",
         }
         _run_guarded(
-            _session_key(kwargs),
+            kwargs["session_id"],
             "tool_outcome",
             lambda: adapter_for_session.outcome_event(
                 tool_name, success=success, details=details
@@ -661,14 +698,14 @@ def register(
     def transform_tool_result(**kwargs: Any) -> Any:
         if not enable_ambient:
             return kwargs.get("result")
-        adapter_for_session = _ensure_session(kwargs)
+        adapter_for_session = _tool_adapter(kwargs)
         if adapter_for_session is None:
             return kwargs.get("result")
         tool_name = kwargs.get("tool_name", "")
         args = kwargs.get("args", {}) or {}
         result = kwargs.get("result")
         ok, annotated = _run_guarded(
-            _session_key(kwargs),
+            kwargs["session_id"],
             "tool_annotation",
             lambda: adapter_for_session.annotate(tool_name, args, result),
         )
@@ -679,8 +716,8 @@ def register(
     def on_session_start(**kwargs: Any) -> None:
         # Startup may precede the session row. Retain only routing hints and
         # defer minting until a turn, when the host can supply full lineage.
-        session_id = _session_key(kwargs)
         with adapter_lock:
+            session_id = _session_key_locked(kwargs)
             if session_id and session_id not in _adapters and session_id not in retiring:
                 platform, parent = startup.get(session_id, ("", ""))
                 startup[session_id] = (
@@ -689,7 +726,8 @@ def register(
                 )
 
     def _close_session(**kwargs: Any) -> None:
-        session_id = _session_key(kwargs)
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs)
         if not session_id:
             return None
         _retire(session_id)
@@ -704,6 +742,7 @@ def register(
     if enable_ambient:
         ctx.register_hook("transform_tool_result", transform_tool_result)
     ctx.register_hook("on_session_start", on_session_start)
+    ctx.register_hook("on_session_end", on_session_end)
     ctx.register_hook("on_session_finalize", _close_session)
     ctx.register_hook("on_session_reset", _close_session)
 

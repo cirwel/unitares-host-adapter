@@ -268,14 +268,16 @@ def test_hermes_five_turn_matrix(
 
     assert len(transport.checkins) == expected_attempts
 
-    gate_result = ctx.hooks["pre_tool_call"](session_id="s-matrix", tool_name="Read", args={})
+    foreground = dict(session_id="s-matrix", turn_id="tool-turn")
+    ctx.hooks["pre_llm_call"](**foreground, model="m", platform="cli")
+    gate_result = ctx.hooks["pre_tool_call"](**foreground, tool_name="Read", args={})
     if regime == "scores_on_pause":
         assert gate_result is not None and gate_result["action"] == "block"
     else:
         assert gate_result is None
 
     ambient_result = ctx.hooks["transform_tool_result"](
-        session_id="s-matrix", tool_name="Read", args={}, result="ok"
+        **foreground, tool_name="Read", args={}, result="ok"
     )
     if regime == "scores_on_pause":
         assert "[UNITARES]" in ambient_result

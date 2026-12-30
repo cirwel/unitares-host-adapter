@@ -156,7 +156,7 @@ For intentional contribution credit, first verify the current episode through it
 
 ### Advanced: manual binding and per-tool modes
 
-The example below targets **0.4.0**. For a custom Hermes plugin, install this checkout into the Python environment Hermes uses:
+The example below targets this checkout. Published **0.4.0** lacks the foreground turn filter described below. For a custom Hermes plugin, install this checkout into the Python environment Hermes uses:
 
 ```bash
 python3 -m pip install .
@@ -176,6 +176,7 @@ provides_hooks:
   - post_llm_call
   - post_tool_call
   - on_session_start
+  - on_session_end
   - on_session_finalize
   - on_session_reset
 ```
@@ -198,7 +199,7 @@ Per-tool modes require explicit registration **and matching hook declarations** 
 | `enable_ambient=True` | `transform_tool_result` | Append governance annotations to tool results the agent sees. |
 | `enable_outcomes=True` | `post_tool_call` | Send tool success/failure observations. |
 
-For example, after ensuring all three hooks are declared in the manifest (`post_tool_call` is already present in the 0.4.0 example):
+For example, after ensuring all three hooks are declared in the manifest (`post_tool_call` is already present above):
 
 ```python
 register_unitares(ctx, enable_gate=True, enable_ambient=True, enable_outcomes=True)
@@ -309,10 +310,19 @@ operations off that shared route, including the parent's calls. A separate
 parent-only route can report the parent's assessment of a child's work.
 The HTTP shim provides transport continuity only.
 
-Hermes uses its own adapter per host session. Hooks with only a `task_id`
-now skip governance, including optional tool gates. Only enable the binding
-on hosts that supply a distinct `session_id` for each caller. Conflicting
-parent and child roles disable that session for the rest of the registration.
+Hermes uses one adapter per foreground session. A background review can
+reuse the parent's `session_id` while running a different turn and skipping
+`pre_llm_call`. This checkout counts tools and runs optional gates, outcomes
+and annotations only for the exact `session_id` and nonblank `turn_id` opened
+by a successful foreground `pre_llm_call`. A tool callback cannot onboard.
+Unmatched tools run unchanged, without a governance gate. Hosts without turn
+IDs retain turn reporting but lose tool counts and per-tool governance.
+
+Use this binding only when Hermes distinguishes foreground callers and gives
+each turn a fresh ID. A `task_id` alone cannot select a session. If a fork
+can duplicate both IDs, keep protected operations off that route. Conflicting
+foreground parent and child roles disable the session for the registration.
+
 The OpenAI proxy continues to report observations under its own process identity.
 
 ### Delivery options

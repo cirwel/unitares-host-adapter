@@ -173,17 +173,72 @@ class Hooks:
         setattr(self, name, handler)
 
 
+@pytest.mark.parametrize("turn", [None, "", " ", 42, "other", " owner "])
+def test_hermes_tool_needs_a_matching_foreground_turn(turn):
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter_factory=lambda: UnitaresAdapter.for_exclusive_owner(transport),
+             enable_outcomes=True, enable_gate=True, enable_ambient=True)
+    owner = dict(session_id="same", turn_id="owner")
+    ctx.pre_llm_call(**owner)
+    tool = dict(session_id="same", turn_id=turn, tool_name="read")
+    assert ctx.pre_tool_call(**tool) is None
+    ctx.post_tool_call(**tool)
+    assert ctx.transform_tool_result(**tool, result="raw") == "raw"
+    ctx.post_llm_call(**owner)
+    assert [name for name, _ in transport.calls] == ["onboard", "sync_state"]
+    assert transport.calls[-1][1]["sensor_data"]["afferents"]["values"]["turn_tool_calls"] == 0
+
+
 def test_hermes_task_cannot_select_same_named_parent_session():
     ctx = Hooks()
     transport = Transport()
     register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
-    ctx.pre_llm_call(session_id="same")
-    ctx.post_tool_call(task_id="same", tool_name="tool", status="ok")
-    ctx.post_tool_call(session_id="other", tool_name="tool", status="ok")
+    ctx.pre_llm_call(session_id="same", turn_id="one")
+    ctx.post_tool_call(task_id="same", turn_id="one", tool_name="tool", status="ok")
+    ctx.post_tool_call(session_id="other", turn_id="one", tool_name="tool", status="ok")
     ctx.on_session_finalize(session_id="other")
-    ctx.post_tool_call(session_id="same", tool_name="tool", status="ok")
+    ctx.post_tool_call(session_id="same", turn_id="one", tool_name="tool", status="ok")
     assert [name for name, _ in transport.calls] == ["onboard", "record_result"]
     assert transport.calls[-1][1]["client_session_id"] == "proof-1"
+
+
+def test_hermes_tools_never_open_or_reopen_a_turn():
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter_factory=lambda: UnitaresAdapter.for_exclusive_owner(transport),
+             enable_outcomes=True, enable_turn_checkin=False)
+    owner = dict(session_id="same", turn_id="one")
+    ctx.post_tool_call(**owner, tool_name="early")
+    assert transport.calls == []
+    ctx.pre_llm_call(**owner)
+    ctx.post_tool_call(**owner, tool_name="foreground")
+    ctx.post_llm_call(**owner)
+    ctx.post_tool_call(**owner, tool_name="after-turn")
+    ctx.pre_llm_call(session_id="same")
+    ctx.post_tool_call(session_id="same", tool_name="missing-id")
+    ctx.post_tool_call(**owner, tool_name="stale")
+    assert [name for name, _ in transport.calls] == ["onboard", "record_result"]
+
+
+def test_hermes_replacement_turn_discards_old_counts_and_ignores_late_events():
+    ctx = Hooks()
+    transport = Transport()
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport))
+    first = dict(session_id="same", turn_id="old")
+    second = dict(session_id="same", turn_id="new")
+    ctx.pre_llm_call(**first)
+    ctx.post_tool_call(**first, status="error")
+    ctx.pre_llm_call(**second)
+    ctx.post_llm_call(**first)
+    ctx.on_session_end(**first)
+    ctx.post_tool_call(**first, status="error")
+    ctx.post_tool_call(session_id="same", turn_id="review", status="error")
+    ctx.post_tool_call(**second, status="ok")
+    ctx.post_llm_call(**second)
+    assert [name for name, _ in transport.calls] == ["onboard", "sync_state"]
+    counts = transport.calls[-1][1]["sensor_data"]["afferents"]["values"]
+    assert counts["turn_tool_calls"] == 1 and counts["turn_tool_errors"] == 0
 
 
 @pytest.mark.parametrize("parent_metadata", [{}, {"parent_session_id": "same"}])
@@ -242,6 +297,30 @@ class PausedTransport(Transport):
             self.entered.set()
             assert self.resume.wait(5)
         return result
+
+
+def test_hermes_interrupted_during_onboarding_cannot_reactivate_tool_hooks():
+    ctx = Hooks()
+    transport = PausedTransport("onboard")
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), enable_outcomes=True)
+    first = dict(session_id="same", turn_id="interrupted")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        mint = pool.submit(ctx.pre_llm_call, **first)
+        try:
+            assert transport.entered.wait(3)
+            ctx.on_session_end(**first, interrupted=True)
+        finally:
+            transport.resume.set()
+        mint.result(timeout=5)
+    ctx.post_tool_call(**first, tool_name="late")
+    assert [name for name, _ in transport.calls] == ["onboard"]
+    # Turn cleanup keeps the foreground session ready for the next turn.
+    second = dict(session_id="same", turn_id="next")
+    ctx.pre_llm_call(**second)
+    ctx.post_tool_call(**second, tool_name="foreground")
+    ctx.on_session_end(**second, failed=True)
+    ctx.post_tool_call(**second, tool_name="after-failure")
+    assert [name for name, _ in transport.calls] == ["onboard", "record_result"]
 
 
 def test_hermes_reserves_injected_adapter_before_first_mint():
@@ -326,17 +405,18 @@ def test_denied_hermes_finalization_keeps_the_original_registration():
     ctx = Hooks()
     authorized = True
     register(ctx, adapter_factory=lambda: UnitaresAdapter(transport, owns_execution=lambda: authorized))
-    ctx.pre_llm_call(session_id="same")
-    ctx.post_tool_call(session_id="same", tool_name="counted")
+    owner = dict(session_id="same", turn_id="one")
+    ctx.pre_llm_call(**owner)
+    ctx.post_tool_call(**owner, tool_name="counted")
     authorized = False
     ctx.on_session_start(session_id="same", parent_session_id="same", platform="subagent")
-    ctx.post_tool_call(session_id="same", tool_name="foreign")
+    ctx.post_tool_call(**owner, tool_name="foreign")
     for _ in range(4):
         ctx.post_llm_call(session_id="same")
     ctx.on_session_finalize(session_id="same")
     authorized = True
-    ctx.pre_llm_call(session_id="same")
-    ctx.post_llm_call(session_id="same")
+    ctx.pre_llm_call(**owner)
+    ctx.post_llm_call(**owner)
     assert [name for name, _ in transport.calls] == ["onboard", "sync_state"]
     assert transport.calls[-1][1]["client_session_id"] == "proof-1"
     assert transport.calls[-1][1]["sensor_data"]["afferents"]["values"]["turn_tool_calls"] == 1

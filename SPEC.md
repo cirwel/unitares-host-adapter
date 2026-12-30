@@ -129,9 +129,25 @@ reserves the adapter before onboarding. It verifies the owner and closes the
 local binding before attempting a best-effort presence release. Hooks during
 retirement are ignored.
 After reset or finalization, only a new `pre_llm_call` can reopen that label.
-The host must keep concurrent agents distinct and finish old callbacks before
-reusing a session ID. When all hook metadata is identical the adapter cannot
-detect sharing. Do not register the binding on such a host.
+The host must keep foreground sessions distinct and finish old callbacks before
+reusing a session ID.
+
+Within each session, Hermes must supply a fresh host-controlled `turn_id` for
+each turn, including background reviews. Only a successfully bound
+`pre_llm_call` opens tool reporting for the exact session and turn. The IDs
+correlate events locally and never establish caller proof. A fork that skips
+turn hooks and has its own turn ID cannot contribute to the parent's counts,
+gate, annotate or record an outcome. Do not register this binding if callers
+can duplicate both IDs or open foreground turns under another caller's session.
+
+There is one active foreground turn per session. A new turn supersedes the
+previous one. `post_llm_call` consumes its counters and `on_session_end` also
+clears interrupted turns without releasing the session. An unmatched tool
+callback has no governance effect and Hermes continues normally. This also
+applies when turn IDs are absent, onboarding fails, or compaction changes
+the session ID mid-turn. A completion can still report the turn under the
+new session. Tools require a fresh turn start there.
+
 Hermes runs async adapter methods on a helper thread.
 Any custom check must remain valid there.
 
