@@ -77,7 +77,7 @@ class FailingOnboardTransport(FakeTransport):
 @pytest.mark.asyncio
 async def test_checkin_returns_verdict_with_action():
     t = FakeTransport({"action": "guide", "message": "near boundary"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     v = await a.checkin("unit test")
     assert v.action == "guide"
     assert v.message == "near boundary"
@@ -87,7 +87,7 @@ async def test_checkin_returns_verdict_with_action():
 @pytest.mark.asyncio
 async def test_gate_returns_block_on_pause():
     t = FakeTransport({"action": "pause", "message": "high entropy"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     d = await a.gate("Bash", {"command": "rm -rf /"})
     assert d is not None
     assert d.as_dict() == {"action": "block", "message": "high entropy"}
@@ -96,7 +96,7 @@ async def test_gate_returns_block_on_pause():
 @pytest.mark.asyncio
 async def test_gate_returns_none_on_proceed():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     d = await a.gate("Read", {"path": "/tmp/x"})
     assert d is None
 
@@ -104,7 +104,7 @@ async def test_gate_returns_none_on_proceed():
 @pytest.mark.asyncio
 async def test_gate_returns_block_on_reject():
     t = FakeTransport({"action": "reject", "message": "policy violation"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     d = await a.gate("tool", {})
     assert d is not None
     assert d.as_dict()["action"] == "block"
@@ -114,7 +114,7 @@ async def test_gate_returns_block_on_reject():
 @pytest.mark.asyncio
 async def test_annotate_empty_on_proceed_no_margin():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     ar = await a.annotate("Read", {}, "file contents")
     assert ar.result == "file contents"
     assert ar.annotation == ""
@@ -124,7 +124,7 @@ async def test_annotate_empty_on_proceed_no_margin():
 @pytest.mark.asyncio
 async def test_annotate_carries_margin_and_guidance():
     t = FakeTransport({"action": "guide", "margin": "tight", "message": "watch entropy"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     ar = await a.annotate("Read", {}, "file contents")
     assert "guide" in ar.annotation
     assert "tight" in ar.annotation
@@ -137,7 +137,7 @@ async def test_annotate_carries_margin_and_guidance():
 @pytest.mark.asyncio
 async def test_on_session_start_calls_onboard_with_real_identity_args():
     t = FakeTransport()
-    a = UnitaresAdapter(t, agent_label="Hermes Test", model_type="hermes-test")
+    a = UnitaresAdapter.for_exclusive_owner(t, agent_label="Hermes Test", model_type="hermes-test")
     await a.on_session_start("s-123", purpose="test")
     assert a.session_id == "s-123"
     assert t.list_tools_calls == 1
@@ -152,7 +152,7 @@ async def test_on_session_start_calls_onboard_with_real_identity_args():
 @pytest.mark.asyncio
 async def test_on_session_start_captures_client_session_id():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     assert a.client_session_id is None
     await a.on_session_start("s-123")
     # Captured from the onboard response, distinct from the host session id.
@@ -163,7 +163,7 @@ async def test_on_session_start_captures_client_session_id():
 async def test_on_session_start_refuses_incompatible_public_tool_surface_before_onboard():
     """An incompatible server must not receive an identity-minting call."""
     t = FakeTransport(available_tools={"onboard", "process_agent_update"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     with pytest.raises(RuntimeError, match="sync_state"):
         await a.on_session_start("s-incompatible")
@@ -175,7 +175,7 @@ async def test_on_session_start_refuses_incompatible_public_tool_surface_before_
 async def test_on_session_start_uses_start_session_when_onboard_is_unadvertised():
     """A server that lists only the start_session alias still onboards."""
     t = FakeTransport(available_tools={"start_session", "sync_state", "record_result"})
-    a = UnitaresAdapter(t, agent_label="Hermes Test", model_type="hermes-test")
+    a = UnitaresAdapter.for_exclusive_owner(t, agent_label="Hermes Test", model_type="hermes-test")
     await a.on_session_start("s-alias", purpose="test")
 
     name, args = t.calls[0]
@@ -187,7 +187,7 @@ async def test_on_session_start_uses_start_session_when_onboard_is_unadvertised(
 @pytest.mark.asyncio
 async def test_on_session_start_prefers_onboard_when_both_are_advertised():
     t = FakeTransport(available_tools={"onboard", "start_session", "sync_state"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-both")
 
     assert t.calls[0][0] == "onboard"
@@ -196,7 +196,7 @@ async def test_on_session_start_prefers_onboard_when_both_are_advertised():
 @pytest.mark.asyncio
 async def test_on_session_start_refuses_when_no_onboarding_tool_is_advertised():
     t = FakeTransport(available_tools={"sync_state", "record_result"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     with pytest.raises(RuntimeError, match="onboard or start_session"):
         await a.on_session_start("s-none")
@@ -209,7 +209,7 @@ async def test_calls_echo_client_session_id_after_onboard():
     # The strict-safety contract: every post-onboard call must carry the
     # captured proof, or it resolves by transport fingerprint to a sibling.
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     await a.checkin("did work")
     await a.gate("Bash", {"command": "ls"})
@@ -226,7 +226,7 @@ async def test_no_client_session_id_echoed_before_onboard():
     # Without an onboard, there is no proof to echo — calls go out bare and the
     # server applies its own (fingerprint) resolution; we do not fabricate one.
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.checkin("no session yet")
     assert "client_session_id" not in t.calls[-1][1]
 
@@ -234,15 +234,15 @@ async def test_no_client_session_id_echoed_before_onboard():
 @pytest.mark.asyncio
 async def test_session_start_does_not_rebind_or_reuse_stale_proof_on_onboard_failure():
     t = FailingOnboardTransport()
-    a = UnitaresAdapter(t)
-    a._session_id = "old-session"
-    a._client_session_id = "old-csid"
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     with pytest.raises(RuntimeError, match="onboard failed"):
         await a.on_session_start("new-session", purpose="retry-test")
 
-    assert a.session_id == "old-session"
-    assert a.client_session_id == "old-csid"
+    assert a.session_id is None
+    assert a.client_session_id is None
+    with pytest.raises(PermissionError):
+        await a.checkin("no fallback after a failed mint")
 
     with pytest.raises(ValueError, match="not confirmed"):
         await a.on_session_start("new-session", purpose="retry-test")
@@ -254,7 +254,7 @@ async def test_session_start_does_not_rebind_or_reuse_stale_proof_on_onboard_fai
 @pytest.mark.asyncio
 async def test_session_end_clears_client_session_id():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     assert a.client_session_id == "csid-1"
     await a.on_session_end("s-1")
@@ -264,7 +264,7 @@ async def test_session_end_clears_client_session_id():
 @pytest.mark.asyncio
 async def test_outcome_event_feeds_calibration():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.outcome_event("Bash", success=True, details={"exit_code": 0})
     name, args = t.calls[-1]
     assert name == "record_result"
@@ -282,7 +282,7 @@ async def test_outcome_event_feeds_calibration():
 @pytest.mark.asyncio
 async def test_outcome_event_keeps_observed_identity_authoritative():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.outcome_event(
         "Bash",
         success=True,
@@ -297,7 +297,7 @@ async def test_outcome_event_keeps_observed_identity_authoritative():
 @pytest.mark.asyncio
 async def test_checkin_names_public_operation_in_provenance():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     await a.checkin(
         "did work",
@@ -315,7 +315,7 @@ async def test_checkin_names_public_operation_in_provenance():
 @pytest.mark.asyncio
 async def test_checkin_redacts_nested_provenance_and_keeps_operation_authoritative():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     await a.checkin(
         "did work",
@@ -336,7 +336,7 @@ async def test_checkin_redacts_nested_provenance_and_keeps_operation_authoritati
 @pytest.mark.asyncio
 async def test_prediction_id_binding_is_explicit_per_outcome():
     t = FakeTransport({"action": "proceed", "prediction_id": "pred-public-1"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     verdict = await a.checkin("bounded prediction", confidence=0.8)
     await a.outcome_event(
@@ -355,7 +355,7 @@ async def test_prediction_id_binding_is_explicit_per_outcome():
 @pytest.mark.asyncio
 async def test_missing_prediction_id_does_not_create_a_binding():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     await a.checkin("metadata-only checkin")
     await a.outcome_event("Read", success=True)
@@ -366,7 +366,7 @@ async def test_missing_prediction_id_does_not_create_a_binding():
 @pytest.mark.asyncio
 async def test_tool_telemetry_redacts_nested_secrets_and_dsn_credentials():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
 
     await a.gate(
         "Bash",
@@ -393,7 +393,7 @@ async def test_tool_telemetry_redacts_nested_secrets_and_dsn_credentials():
 @pytest.mark.asyncio
 async def test_outcome_event_failure_maps_to_task_failed():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.outcome_event("Bash", success=False)
     assert t.calls[-1][1]["outcome_type"] == "task_failed"
 
@@ -401,7 +401,7 @@ async def test_outcome_event_failure_maps_to_task_failed():
 @pytest.mark.asyncio
 async def test_response_mode_propagates_through_checkin():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.checkin("p", response_mode="full")
     assert t.calls[-1][1]["response_mode"] == "full"
 
@@ -409,7 +409,7 @@ async def test_response_mode_propagates_through_checkin():
 @pytest.mark.asyncio
 async def test_gate_uses_minimal_response_mode():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.gate("Read", {})
     assert t.calls[-1][1]["response_mode"] == "minimal"
 
@@ -420,7 +420,7 @@ async def test_gate_uses_minimal_response_mode():
 async def test_checkin_targets_public_sync_state_alias_with_real_args():
     # Public MCP surfaces expose sync_state, and purpose maps to response_text.
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.checkin("did the thing", confidence=0.8)
     name, args = t.calls[-1]
     assert name == "sync_state"
@@ -434,7 +434,7 @@ async def test_checkin_targets_public_sync_state_alias_with_real_args():
 async def test_verdict_parsed_from_verdict_value_shape():
     # process_agent_update nests the action under verdict.value, margin at top.
     t = FakeTransport({"action": "pause", "message": "high entropy", "margin": "tight"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     v = await a.checkin("x")
     assert v.action == "pause"
     assert v.blocks
@@ -445,7 +445,7 @@ async def test_verdict_parsed_from_verdict_value_shape():
 @pytest.mark.asyncio
 async def test_gate_folds_context_into_response_text_no_tool_context():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.gate("Bash", {"command": "ls"})
     _, args = t.calls[-1]
     assert "tool_context" not in args  # server has no such param
@@ -456,7 +456,7 @@ async def test_gate_folds_context_into_response_text_no_tool_context():
 @pytest.mark.asyncio
 async def test_annotate_lite_maps_to_minimal_response_mode():
     t = FakeTransport({"action": "proceed"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.annotate("Read", {}, "contents")  # default response_mode="lite"
     name, args = t.calls[-1]
     assert name == "sync_state"
@@ -485,7 +485,7 @@ class EnvelopeTransport(FakeTransport):
 @pytest.mark.parametrize("case", _SERVER_CASES, ids=lambda case: case["name"])
 async def test_server_generated_sync_state_contract(case):
     transport = EnvelopeTransport(case["response"])
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     await adapter.on_session_start("host-session")
     verdict = await adapter.checkin("contract", response_mode=case["arguments"]["response_mode"])
     assert verdict.action == case["expected_action"]
@@ -530,7 +530,7 @@ async def test_paused_refusal_keeps_later_gates_blocked():
         "status": "paused",
         "error": "Agent is paused - check-ins and new shared-memory entries are refused",
     }
-    adapter = UnitaresAdapter(EnvelopeTransport(response))
+    adapter = UnitaresAdapter.for_exclusive_owner(EnvelopeTransport(response))
     verdict = await adapter.checkin("still paused")
     assert verdict.action == "pause"
     assert verdict.blocks
@@ -565,7 +565,7 @@ class ReleaseTransport(FakeTransport):
 @pytest.mark.asyncio
 async def test_on_session_start_declares_lineage_only_when_both_fields_given():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1", parent_agent_id="parent-uuid", spawn_reason="compaction")
     args = t.calls[-1][1]
     assert args["parent_agent_id"] == "parent-uuid"
@@ -574,7 +574,7 @@ async def test_on_session_start_declares_lineage_only_when_both_fields_given():
     assert a.agent_uuid == "u-1"
 
     t2 = FakeTransport()
-    b = UnitaresAdapter(t2)
+    b = UnitaresAdapter.for_exclusive_owner(t2)
     await b.on_session_start("s-2", parent_agent_id="parent-uuid")
     assert "parent_agent_id" not in t2.calls[-1][1]
     assert "spawn_reason" not in t2.calls[-1][1]
@@ -583,7 +583,7 @@ async def test_on_session_start_declares_lineage_only_when_both_fields_given():
 @pytest.mark.asyncio
 async def test_release_presence_prefers_direct_agent_tool_and_echoes_proof():
     t = ReleaseTransport(available_tools={"onboard", "sync_state", "agent"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     assert await a.release_presence() is True
     name, args = t.calls[-1]
@@ -594,7 +594,7 @@ async def test_release_presence_prefers_direct_agent_tool_and_echoes_proof():
 @pytest.mark.asyncio
 async def test_release_presence_uses_use_tool_gateway_when_agent_is_not_advertised():
     t = ReleaseTransport(available_tools={"start_session", "sync_state", "use_tool"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     assert await a.release_presence() is True
     name, args = t.calls[-1]
@@ -607,7 +607,7 @@ async def test_release_presence_uses_use_tool_gateway_when_agent_is_not_advertis
 @pytest.mark.asyncio
 async def test_release_presence_on_old_server_is_silent_and_never_retried():
     t = ReleaseTransport(raise_on_release=True, available_tools={"onboard", "sync_state", "agent"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     assert await a.release_presence() is False
     assert await a.release_presence() is False
@@ -617,7 +617,7 @@ async def test_release_presence_on_old_server_is_silent_and_never_retried():
 @pytest.mark.asyncio
 async def test_release_presence_without_any_route_or_proof_makes_no_call():
     t = ReleaseTransport(available_tools={"onboard", "sync_state"})
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     assert await a.release_presence() is False  # no proof yet
     await a.on_session_start("s-1")
     assert await a.release_presence() is False  # no agent/use_tool advertised
@@ -627,7 +627,7 @@ async def test_release_presence_without_any_route_or_proof_makes_no_call():
 @pytest.mark.asyncio
 async def test_checkin_sends_only_bounded_numeric_afferents():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     await a.checkin(
         "turn",
@@ -654,7 +654,7 @@ async def test_checkin_sends_only_bounded_numeric_afferents():
 @pytest.mark.asyncio
 async def test_checkin_without_afferents_sends_no_sensor_data():
     t = FakeTransport()
-    a = UnitaresAdapter(t)
+    a = UnitaresAdapter.for_exclusive_owner(t)
     await a.on_session_start("s-1")
     await a.checkin("turn")
     assert "sensor_data" not in t.calls[-1][1]
@@ -742,7 +742,7 @@ async def test_sync_state_receipt_v1_shapes_parse_cleanly(
     receipt, expected_action, expected_message, expected_blocks
 ):
     transport = EnvelopeTransport(receipt)
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     await adapter.on_session_start("host-session")
     verdict = await adapter.checkin("milestone", response_mode="receipt")
     assert transport.calls[-1][1]["response_mode"] == "receipt"
@@ -773,7 +773,7 @@ async def test_unassessed_checkin_is_a_record_without_a_verdict(extras):
     from unitares_host_adapter import CheckpointRecorded
 
     raw = {**UNASSESSED, **extras}
-    result = await UnitaresAdapter(EnvelopeTransport(raw)).checkin("work")
+    result = await UnitaresAdapter.for_exclusive_owner(EnvelopeTransport(raw)).checkin("work")
     assert isinstance(result, CheckpointRecorded)
     assert result.checkpoint == raw["checkpoint"] and result.raw is raw
     assert not hasattr(result, "action") and not hasattr(result, "blocks")
@@ -781,7 +781,7 @@ async def test_unassessed_checkin_is_a_record_without_a_verdict(extras):
 
 @pytest.mark.asyncio
 async def test_gate_and_ambient_say_once_that_nothing_was_assessed(caplog):
-    adapter = UnitaresAdapter(EnvelopeTransport(UNASSESSED))
+    adapter = UnitaresAdapter.for_exclusive_owner(EnvelopeTransport(UNASSESSED))
     for _ in range(3):
         assert await adapter.gate("Read", {}) is None
         assert (await adapter.annotate("Read", {}, "output")).render() == "output"
@@ -804,4 +804,4 @@ async def test_gate_and_ambient_say_once_that_nothing_was_assessed(caplog):
 )
 async def test_only_an_accepted_unassessed_checkpoint_counts_as_recorded(change):
     with pytest.raises(ValueError):
-        await UnitaresAdapter(EnvelopeTransport({**UNASSESSED, **change})).checkin("work")
+        await UnitaresAdapter.for_exclusive_owner(EnvelopeTransport({**UNASSESSED, **change})).checkin("work")

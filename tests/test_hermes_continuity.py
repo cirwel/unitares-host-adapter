@@ -215,17 +215,18 @@ def test_link_file_is_bounded(tmp_path: Path) -> None:
 
 def test_turn_checkin_carries_numeric_tool_counts_and_resets(tmp_path: Path) -> None:
     ctx, adapters, _ = _setup(tmp_path)
-    ctx.hooks["pre_llm_call"](session_id="s1", model="m", platform="cli")
+    turn = dict(session_id="s1", turn_id="first")
+    ctx.hooks["pre_llm_call"](**turn, model="m", platform="cli")
     ctx.hooks["post_tool_call"](
-        session_id="s1", tool_name="terminal", args={"command": "cat /etc/secret"},
+        **turn, tool_name="terminal", args={"command": "cat /etc/secret"},
         result='{"output": "TOPSECRET"}', status="ok", duration_ms=40,
     )
     ctx.hooks["post_tool_call"](
-        session_id="s1", tool_name="read_file", args={"path": "/private"},
+        **turn, tool_name="read_file", args={"path": "/private"},
         result='{"error": "denied PRIVATEPATH"}', status="error",
         error_message="PRIVATEPATH denied", duration_ms=2,
     )
-    ctx.hooks["post_llm_call"](session_id="s1", assistant_response="done", model="m", platform="cli")
+    ctx.hooks["post_llm_call"](**turn, assistant_response="done", model="m", platform="cli")
 
     checkin = [e for e in adapters[0].events if e[0] == "checkin"][-1]
     afferents = checkin[2]["afferents"]
@@ -238,18 +239,26 @@ def test_turn_checkin_carries_numeric_tool_counts_and_resets(tmp_path: Path) -> 
     for secret in ("TOPSECRET", "PRIVATEPATH", "/etc/secret", "terminal", "read_file"):
         assert secret not in repr(checkin)
 
-    ctx.hooks["pre_llm_call"](session_id="s1", model="m", platform="cli")
-    ctx.hooks["post_llm_call"](session_id="s1", assistant_response="again", model="m", platform="cli")
+    ctx.hooks["pre_llm_call"](session_id="s1", turn_id="second", model="m", platform="cli")
+    ctx.hooks["post_llm_call"](session_id="s1", turn_id="second", assistant_response="again", model="m", platform="cli")
     second = [e for e in adapters[0].events if e[0] == "checkin"][-1][2]["afferents"]
     assert second["turn_tool_calls"] == 0
     assert second["turn_tool_errors"] == 0
 
 
+def test_legacy_turn_keeps_wall_time_without_claiming_zero_tools(tmp_path: Path) -> None:
+    ctx, adapters, _ = _setup(tmp_path)
+    ctx.hooks["pre_llm_call"](session_id="s1")
+    ctx.hooks["post_tool_call"](session_id="s1", tool_name="ignored", status="error")
+    ctx.hooks["post_llm_call"](session_id="s1")
+    assert set(adapters[0].events[-1][2]["afferents"]) == {"turn_wall_ms"}
+
+
 def test_default_post_tool_call_makes_no_network_call(tmp_path: Path) -> None:
     ctx, adapters, _ = _setup(tmp_path)
-    ctx.hooks["pre_llm_call"](session_id="s1", model="m", platform="cli")
+    ctx.hooks["pre_llm_call"](session_id="s1", turn_id="first", model="m", platform="cli")
     before = list(adapters[0].events)
-    ctx.hooks["post_tool_call"](session_id="s1", tool_name="terminal", status="ok", duration_ms=5)
+    ctx.hooks["post_tool_call"](session_id="s1", turn_id="first", tool_name="terminal", status="ok", duration_ms=5)
     assert adapters[0].events == before
 
 
@@ -292,6 +301,19 @@ def test_open_and_close_without_turn_never_mints_identity(tmp_path: Path) -> Non
     ctx.hooks["on_session_finalize"](session_id="empty")
     assert adapters == []
     assert links.get("empty") is None
+
+
+def test_rotation_mid_turn_does_not_transfer_tool_eligibility(tmp_path: Path) -> None:
+    rows = {"new": {"parent_session_id": "old", "parent_end_reason": "compression"}}
+    ctx, adapters, _ = _setup(tmp_path, lookup=rows.get)
+    ctx.hooks["pre_llm_call"](session_id="old", turn_id="turn")
+    ctx.hooks["post_tool_call"](session_id="new", turn_id="turn", status="ok")
+    assert len(adapters) == 1
+    ctx.hooks["post_llm_call"](session_id="new", turn_id="turn")
+    assert _start_kwargs(adapters[1])["spawn_reason"] == "compaction"
+    assert adapters[0].released == 1
+    assert adapters[1].events[-1][0] == "checkin"
+    assert not adapters[1].events[-1][2]["afferents"]
 
 
 def test_in_place_compaction_keeps_identity(tmp_path: Path) -> None:

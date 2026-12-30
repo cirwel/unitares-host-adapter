@@ -100,40 +100,53 @@ class GovernanceProxy:
 
     async def stop(self) -> None:
         """Signal the worker to drain and close the session, then await it."""
-        if self._worker is not None:
-            await self._queue.put(None)  # shutdown sentinel
-            await self._worker
+        try:
+            if self._worker is not None:
+                await self._queue.put(None)  # shutdown sentinel
+                await self._worker
+        finally:
             self._worker = None
-        await self.upstream.aclose()
+            await self.upstream.aclose()
 
     async def _run_worker(self) -> None:
         # Connect on THIS task; all later call_tool + aclose stay on it.
+        reserved = False
         try:
-            await self.adapter.on_session_start(
-                self.session_label, purpose="openai governance proxy"
-            )
-            self._started = True
-        except Exception:
-            self._degraded = True  # forward un-governed rather than break the user
-        try:
+            try:
+                if isinstance(self.adapter, UnitaresAdapter):
+                    self.adapter._reserve_session(self.session_label, fresh=True)
+                reserved = True
+                await self.adapter.on_session_start(
+                    self.session_label, purpose="openai governance proxy"
+                )
+                self._started = True
+            except Exception:
+                self._degraded = True  # forward un-governed rather than break the user
             while True:
                 job = await self._queue.get()
                 if job is None:
                     break
                 body, fut = job
                 try:
-                    result = await asyncio.wait_for(
-                        self._do_checkin(body), timeout=self.checkin_timeout
-                    )
+                    # wait_for(coroutine) creates a child task, breaking the
+                    # transport and any owner check tied to the worker task.
+                    async with asyncio.timeout(self.checkin_timeout):
+                        result = await self._do_checkin(body)
                 except Exception:
                     result = None  # fail-open
                 if fut is not None and not fut.done():
                     fut.set_result(result)
         finally:
-            transport = getattr(self.adapter, "_transport", None)
-            aclose = getattr(transport, "aclose", None)
-            if aclose is not None:
-                await aclose()
+            if reserved:
+                self._started = False
+                try:
+                    if isinstance(self.adapter, UnitaresAdapter):
+                        await self.adapter.on_session_end(self.session_label)
+                finally:
+                    transport = getattr(self.adapter, "_transport", None)
+                    aclose = getattr(transport, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
 
     async def _do_checkin(self, body: dict[str, Any]) -> Optional[str]:
         if self._degraded:
@@ -196,7 +209,8 @@ def build_app(
 
         up = upstream_url or os.environ.get("UNITARES_PROXY_UPSTREAM", DEFAULT_UPSTREAM)
         proxy = GovernanceProxy(
-            UnitaresAdapter(StreamableHTTPTransport.from_env()),
+            # Only the proxy's own observer can make governance calls here.
+            UnitaresAdapter.for_exclusive_owner(StreamableHTTPTransport.from_env()),
             httpx.AsyncClient(base_url=up, timeout=None),
             mode=mode or os.environ.get("UNITARES_PROXY_MODE", "observe"),
         )
