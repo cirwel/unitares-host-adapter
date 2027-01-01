@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
+import os
 import re
-from typing import Any, Optional, Protocol
+import threading
+from collections.abc import Awaitable, Callable
+from typing import Any, Optional, Protocol, Self
 
 from unitares_host_adapter.types import (
     AnnotatedResult,
@@ -33,11 +37,20 @@ REQUIRED_LIFECYCLE_TOOLS = frozenset({"sync_state"})
 ONBOARD_TOOLS = ("onboard", "start_session")
 
 
+class OnboardingInProgress(ValueError):
+    """Another caller owns an in-flight onboarding attempt, not a failure."""
+
+
+class OwnershipRequired(PermissionError):
+    """The host has not established a live, exclusive caller for this operation."""
+
+
 class UnitaresAdapter:
     """Adapter that exposes UNITARES governance as three delivery modes.
 
-    Typical lifetime: one instance per host session. Construct with an MCPTransport
-    already connected to a UNITARES governance MCP (e.g. http://127.0.0.1:8767/mcp/).
+    Use one instance per live owner. On shared hosts, ``owns_execution`` must
+    synchronously verify that this dispatch belongs to that exact owner.
+    Without a trusted check, governance calls are disabled by default.
 
     For host-specific wiring, import from unitares_host_adapter.bindings.<host>.
     """
@@ -48,22 +61,62 @@ class UnitaresAdapter:
         *,
         agent_label: Optional[str] = None,
         model_type: str = "host-adapter",
+        owns_execution: Callable[[], bool] | None = None,
     ) -> None:
         self._transport = transport
+        self._owns_execution = owns_execution
+        self._owner_pid = os.getpid()
+        self._closed = False
+        self._owner_session: str | None = None
         self._agent_label = agent_label
         self._model_type = model_type
         self._session_id: Optional[str] = None
-        # Governance-issued continuity proof, captured from onboard. Echoed on
-        # every later call so the host's calls form ONE trajectory. Distinct
-        # from `_session_id` (the host's own session id): under the strict
-        # identity gate a call without this resolves by transport fingerprint
-        # and lands on a sibling identity (or is refused), so onboarding alone
-        # is not enough — the proof must be threaded through.
+        # The host session labels this lifetime. Only Core issues the proof.
         self._client_session_id: Optional[str] = None
         self._agent_uuid: Optional[str] = None
+        # A returned but unusable response may follow a successful mint. Do not
+        # silently repeat force_new on the same adapter and create more identities.
+        self._onboard_unconfirmed = False
+        self._onboard_in_progress = False
+        self._onboard_lock = threading.Lock()
         self._release_unsupported = False
         self._available_tools: Optional[set[str]] = None
         self._unassessed_disclosed: set[str] = set()
+
+    @classmethod
+    def for_exclusive_owner(
+        cls,
+        transport: MCPTransport,
+        *,
+        agent_label: str | None = None,
+        model_type: str = "host-adapter",
+    ) -> Self:
+        """Only for a private host channel dedicated to one live owner.
+
+        The host must prevent other actors from invoking this adapter. A
+        worker, connection or conversation ID alone gives no such guarantee.
+        """
+        return cls(
+            transport, agent_label=agent_label, model_type=model_type,
+            owns_execution=lambda: True,
+        )
+
+    def _require_owner(self) -> None:
+        if self._closed:
+            raise OwnershipRequired("UNITARES owner ended")
+        self._require_dispatch()
+
+    def _require_dispatch(self) -> None:
+        if os.getpid() != self._owner_pid or self._owns_execution is None:
+            raise OwnershipRequired("UNITARES requires a verified live host owner")
+        try:
+            allowed = self._owns_execution()
+        except Exception:
+            raise OwnershipRequired("UNITARES ownership check failed") from None
+        if allowed is not True:
+            if inspect.iscoroutine(allowed):
+                allowed.close()
+            raise OwnershipRequired("UNITARES ownership not confirmed")
 
     @property
     def session_id(self) -> Optional[str]:
@@ -71,12 +124,32 @@ class UnitaresAdapter:
 
     @property
     def client_session_id(self) -> Optional[str]:
+        try:
+            self._require_owner()
+        except OwnershipRequired:
+            return None
         return self._client_session_id
 
     @property
     def agent_uuid(self) -> Optional[str]:
         """UUID of the identity minted by the last ``on_session_start``, if reported."""
         return self._agent_uuid
+
+    def _reserve_session(self, session_id: str, *, fresh: bool) -> None:
+        """Claim a lifetime before a host publishes this instance in its registry.
+
+        Separate host registrations have different locks and may reuse labels.
+        Only the winning registration may drive onboarding, including retries.
+        """
+        self._require_owner()
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise OwnershipRequired("UNITARES requires a host session")
+        with self._onboard_lock:
+            if self._closed:
+                raise OwnershipRequired("UNITARES owner ended")
+            if self._owner_session is not None and (fresh or self._owner_session != session_id):
+                raise OwnershipRequired("a different session requires a separate adapter")
+            self._owner_session = session_id
 
     async def on_session_start(
         self,
@@ -93,7 +166,12 @@ class UnitaresAdapter:
         identity (for example ``"compaction"`` when the host compressed its
         context into a new session). The server records the declaration as
         provisional lineage; it never transfers proof, so this is not a resume.
+        A dispatched mint without a valid proof remains unconfirmed: this
+        adapter will not automatically retry it, because the server may have
+        created an identity even if the response was lost. Bindings retain
+        their existing fail-open behavior; a new adapter starts a new attempt.
         """
+        self._reserve_session(session_id, fresh=False)
         await self._ensure_tools(REQUIRED_LIFECYCLE_TOOLS)
         arguments: dict[str, Any] = {
             "name": self._agent_label or f"host-session:{session_id}",
@@ -104,16 +182,68 @@ class UnitaresAdapter:
         if parent_agent_id and spawn_reason:
             arguments["parent_agent_id"] = parent_agent_id
             arguments["spawn_reason"] = spawn_reason
-        raw = await self._transport.call_tool(self._onboard_tool(), arguments)
-        self._session_id = session_id
-        self._client_session_id = _find(raw, "client_session_id")
-        self._agent_uuid = _find(raw, "agent_uuid")
+        onboard_tool = self._onboard_tool()
+        # Discovery can yield to another caller (or run on another event loop).
+        # Atomically recheck and reserve the mint only after discovery succeeds.
+        self._require_owner()
+        with self._onboard_lock:
+            if self._closed:
+                raise OwnershipRequired("UNITARES owner ended")
+            if self._onboard_in_progress:
+                raise OnboardingInProgress("UNITARES onboarding is in progress")
+            if self._onboard_unconfirmed:
+                raise ValueError("UNITARES onboarding response was not confirmed")
+            if self._session_id == session_id and self._client_session_id:
+                return
+            # A timeout or disconnect can hide a successful force_new mint.
+            self._onboard_unconfirmed = True
+            self._onboard_in_progress = True
+        try:
+            raw = await self._transport.call_tool(onboard_tool, arguments)
+            nested = raw.get("raw_governance") if isinstance(raw, dict) else None
+            envelopes = (raw, nested) if isinstance(nested, dict) else (raw,)
+            proof = _find(raw, "client_session_id")
+            if (
+                not isinstance(raw, dict)
+                or any(
+                    item.get("success") is False or "error" in item or item.get("refused") is True
+                    for item in envelopes if isinstance(item, dict)
+                )
+                or not isinstance(proof, str)
+                or not proof.strip()
+            ):
+                raise ValueError("UNITARES onboarding response was not confirmed")
+            agent_uuid = _find(raw, "agent_uuid")
+            self._require_owner()
+            with self._onboard_lock:
+                if self._closed:
+                    raise OwnershipRequired("UNITARES owner ended during onboarding")
+                self._session_id = session_id
+                self._client_session_id = proof
+                self._agent_uuid = agent_uuid if isinstance(agent_uuid, str) and agent_uuid.strip() else None
+                self._onboard_unconfirmed = False
+        finally:
+            # Cancellation after dispatch is ambiguous too: clear only the
+            # contention marker, never the unconfirmed-mint protection.
+            with self._onboard_lock:
+                self._onboard_in_progress = False
 
     async def on_session_end(self, session_id: str, **_: Any) -> None:
-        """Optional final check-in on session close. No-op if not supported by the host."""
-        self._session_id = None
-        self._client_session_id = None
-        self._agent_uuid = None
+        """Retire this adapter permanently, including any outstanding mint."""
+        self._retire(session_id, release=False)
+
+    def _retire(self, session_id: str, *, release: bool) -> Awaitable[bool] | None:
+        """Validate and detach synchronously. Only a fixed presence release may follow."""
+        self._require_owner()
+        with self._onboard_lock:
+            if self._closed or (self._owner_session is not None and self._owner_session != session_id):
+                raise OwnershipRequired("cannot end another host session")
+            proof = self._client_session_id
+            self._closed = True
+            self._session_id = self._client_session_id = self._agent_uuid = None
+        if release and proof and not self._release_unsupported:
+            return self._send_release(proof)
+        return None
 
     async def release_presence(self) -> bool:
         """Tell the server this identity's process has exited; ``True`` when released.
@@ -123,26 +253,32 @@ class UnitaresAdapter:
         refusal or error marks it unsupported for this adapter and returns
         ``False`` without raising. It is never retried.
         """
-        if self._release_unsupported or not self._client_session_id:
+        if self._release_unsupported or not self.client_session_id:
             return False
+        return await self._send_release()
+
+    async def _send_release(self, retiring_proof: str | None = None) -> bool:
         try:
             if self._available_tools is None:
                 self._available_tools = await self._transport.list_tools()
             available = self._available_tools
             if "agent" in available:
-                raw = await self._transport.call_tool(
-                    "agent", self._bind({"action": "release_presence"})
-                )
+                tool = "agent"
+                arguments: dict[str, Any] = {"action": "release_presence"}
             elif "use_tool" in available:
-                raw = await self._transport.call_tool(
-                    "use_tool",
-                    self._bind(
-                        {"tool_name": "agent", "arguments": {"action": "release_presence"}}
-                    ),
-                )
+                tool = "use_tool"
+                arguments = {"tool_name": "agent", "arguments": {"action": "release_presence"}}
             else:
                 self._release_unsupported = True
                 return False
+            if retiring_proof is None:
+                self._bind(arguments)
+            else:
+                self._require_dispatch()
+                arguments["client_session_id"] = retiring_proof
+            raw = await self._transport.call_tool(tool, arguments)
+        except OwnershipRequired:
+            return False
         except Exception:
             self._release_unsupported = True
             return False
@@ -152,13 +288,20 @@ class UnitaresAdapter:
         return released
 
     def _bind(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Echo the captured client_session_id into a call's arguments, if known."""
-        if self._client_session_id and "client_session_id" not in arguments:
-            arguments["client_session_id"] = self._client_session_id
+        """Recheck dispatch after discovery, immediately before transport handoff."""
+        self._require_owner()
+        with self._onboard_lock:
+            if self._closed or self._onboard_unconfirmed or "client_session_id" in arguments:
+                raise OwnershipRequired("UNITARES binding unavailable")
+            if self._client_session_id:
+                arguments["client_session_id"] = self._client_session_id
+            elif self._owner_session is not None:
+                raise OwnershipRequired("UNITARES onboarding incomplete")
         return arguments
 
     async def _ensure_tools(self, required: set[str] | frozenset[str]) -> None:
         """Fail before a write when the server omits required public tool names."""
+        self._require_owner()
         if self._available_tools is None:
             self._available_tools = await self._transport.list_tools()
         missing = sorted(set(required) - self._available_tools)
@@ -365,7 +508,10 @@ class UnitaresAdapter:
     @staticmethod
     def _has_policy_signal(raw: dict[str, Any]) -> bool:
         """True when a reply carries an explicit policy action or typed pause."""
-        if raw.get("error_code") == "AGENT_PAUSED":
+        if raw.get("error_code") == "AGENT_PAUSED" or raw.get("refused") is True:
+            return True
+        nested = raw.get("raw_governance")
+        if isinstance(nested, dict) and UnitaresAdapter._has_policy_signal(nested):
             return True
         summary = raw.get("action_summary")
         if isinstance(summary, dict) and summary.get("action"):
@@ -373,8 +519,7 @@ class UnitaresAdapter:
         state = raw.get("state_summary")
         if isinstance(state, dict) and state.get("action"):
             return True
-        nested = raw.get("raw_governance")
-        source = nested if isinstance(nested, dict) else raw
+        source = raw
         decision = source.get("decision")
         if isinstance(decision, dict) and decision.get("action"):
             return True
@@ -399,6 +544,9 @@ class UnitaresAdapter:
         unconfirmed assessments are never mistaken for approval.
         """
         checkpoint = raw.get("checkpoint")
+        if any(item.get("success") is False or "error" in item
+               for item in _governance_envelopes(raw)):
+            return None
         if (
             raw.get("success") is True
             and "error" not in raw
@@ -420,10 +568,20 @@ class UnitaresAdapter:
         # deferred by policy. Older servers return canonical payloads instead.
         # Once paused, the server refuses new check-ins before producing a
         # decision envelope. This typed policy refusal is not a network error.
-        if raw.get("error_code") == "AGENT_PAUSED":
-            return Verdict(action="pause", message=raw.get("error") or "Agent is paused", raw=raw)
-        if raw.get("success") is False or "error" in raw:
+        envelopes = _governance_envelopes(raw)
+        if any(item.get("success") is False or "error" in item for item in envelopes):
+            # With inconsistent error envelopes, no approval is trustworthy.
+            # Honor the most restrictive explicit action in any supported
+            # field; absent a block, preserve the binding's fail-open error.
+            block = _blocking_error_verdict(raw, envelopes)
+            if block is not None:
+                return block
             raise ValueError("UNITARES response contains no supported policy action")
+        for item in envelopes:
+            if item.get("error_code") == "AGENT_PAUSED":
+                return Verdict(action="pause", message=item.get("error") or "Agent is paused", raw=raw)
+        if any(item.get("refused") is True for item in envelopes):
+            return Verdict(action="reject", message="UNITARES refused this request", raw=raw)
         source = raw
         summary = raw.get("action_summary")
         summary = summary if isinstance(summary, dict) else {}
@@ -441,8 +599,14 @@ class UnitaresAdapter:
         margin = state.get("margin") or raw.get("margin")
         if not action:
             nested = raw.get("raw_governance")
-            if isinstance(nested, dict):
-                source = nested
+            root_policy = {key: value for key, value in raw.items() if key != "raw_governance"}
+            if not UnitaresAdapter._has_policy_signal(root_policy) and isinstance(nested, dict):
+                # Parse the nested envelope using the same precedence rules.
+                nested_verdict = UnitaresAdapter._verdict_from_raw(nested)
+                return Verdict(
+                    action=nested_verdict.action, message=nested_verdict.message,
+                    margin=nested_verdict.margin, raw=raw,
+                )
             decision = source.get("decision")
             decision = decision if isinstance(decision, dict) else {}
             verdict = source.get("verdict")
@@ -492,6 +656,49 @@ class UnitaresAdapter:
             margin=margin,
             raw=raw,
         )
+
+
+def _governance_envelopes(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the root and nested governance envelopes in order."""
+    result = []
+    current: Any = raw
+    while isinstance(current, dict) and all(current is not item for item in result):
+        result.append(current)
+        current = current.get("raw_governance")
+    return result
+
+
+def _blocking_error_verdict(
+    raw: dict[str, Any], envelopes: list[dict[str, Any]]
+) -> Optional[Verdict]:
+    """In an error, rank explicit reject above pause across supported fields."""
+    best: Optional[Verdict] = None
+    for item in envelopes:
+        candidates: list[tuple[Any, Any]] = []
+        if item.get("refused") is True:
+            candidates.append(("reject", "UNITARES refused this request"))
+        if item.get("error_code") == "AGENT_PAUSED":
+            candidates.append(("pause", item.get("error") or "Agent is paused"))
+        for key in ("action_summary", "state_summary", "decision", "verdict"):
+            part = item.get(key)
+            if isinstance(part, dict):
+                reason = part.get("reason") or part.get("meaning") or part.get("next_action")
+                fields = ("decision_action", "action", "value") if key == "verdict" else ("action",)
+                candidates.extend((part.get(field), reason)
+                                  for field in fields)
+            elif key == "verdict":
+                candidates.append((part, None))
+        candidates.append((item.get("action"), None))
+        for candidate, reason in candidates:
+            action = candidate.strip().lower() if isinstance(candidate, str) else ""
+            if action in {"block", "high-risk", "stop"}:
+                action = "pause"
+            if action not in {"pause", "reject"}:
+                continue
+            if best is None or (best.action == "pause" and action == "reject"):
+                message = reason or item.get("reason") or item.get("message") or ""
+                best = Verdict(action=action, message=message, raw=raw)  # type: ignore[arg-type]
+    return best
 
 
 def _mode_args(mode: "ResponseMode") -> dict[str, str]:

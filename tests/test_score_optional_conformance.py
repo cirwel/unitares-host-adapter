@@ -92,7 +92,7 @@ async def test_core_score_optional_fixtures_parse_as_specified(case: dict[str, A
     response = case["response"]
     expected = case["expected"]
     transport = ScriptedTransport(lambda _n, _args: response)
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     await adapter.on_session_start("fixture-session")
 
     mode = case["arguments"]["response_mode"]
@@ -120,7 +120,7 @@ async def test_idempotent_replay_discloses_replay_separately_from_no_assessor(ca
     replay = FIXTURE_BY_NAME["idempotent-replay-receipt"]["response"]
     unassessed = FIXTURE_BY_NAME["scores-off-receipt"]["response"]
     replies = iter([replay, replay, unassessed, unassessed])
-    adapter = UnitaresAdapter(ScriptedTransport(lambda _n, _args: next(replies)))
+    adapter = UnitaresAdapter.for_exclusive_owner(ScriptedTransport(lambda _n, _args: next(replies)))
     await adapter.on_session_start("replay-session")
 
     with caplog.at_level("WARNING", logger="unitares_host_adapter.core"):
@@ -171,7 +171,7 @@ async def test_inconsistent_replay_or_unassessed_reply_with_block_still_blocks(
     inconsistent: dict[str, Any],
 ) -> None:
     """Any reply carrying a blocking policy action or AGENT_PAUSED cannot slip past gate."""
-    adapter = UnitaresAdapter(ScriptedTransport(lambda _n, _args: inconsistent))
+    adapter = UnitaresAdapter.for_exclusive_owner(ScriptedTransport(lambda _n, _args: inconsistent))
     await adapter.on_session_start("defensive")
     directive = await adapter.gate("Bash", {"cmd": "rm -rf /"})
     assert directive is not None and directive.as_dict()["action"] == "block"
@@ -247,7 +247,7 @@ def test_hermes_five_turn_matrix(
     links = SessionLinks(tmp_path / "sessions.json")
     register(
         ctx,
-        adapter=UnitaresAdapter(transport),
+        adapter=UnitaresAdapter.for_exclusive_owner(transport),
         enable_gate=True,
         enable_ambient=True,
         session_links=links,
@@ -268,14 +268,16 @@ def test_hermes_five_turn_matrix(
 
     assert len(transport.checkins) == expected_attempts
 
-    gate_result = ctx.hooks["pre_tool_call"](session_id="s-matrix", tool_name="Read", args={})
+    foreground = dict(session_id="s-matrix", turn_id="tool-turn")
+    ctx.hooks["pre_llm_call"](**foreground, model="m", platform="cli")
+    gate_result = ctx.hooks["pre_tool_call"](**foreground, tool_name="Read", args={})
     if regime == "scores_on_pause":
         assert gate_result is not None and gate_result["action"] == "block"
     else:
         assert gate_result is None
 
     ambient_result = ctx.hooks["transform_tool_result"](
-        session_id="s-matrix", tool_name="Read", args={}, result="ok"
+        **foreground, tool_name="Read", args={}, result="ok"
     )
     if regime == "scores_on_pause":
         assert "[UNITARES]" in ambient_result
@@ -304,7 +306,7 @@ def test_hermes_timeout_bounds_cancellation_resistant_stall_on_no_loop_path(monk
 
     transport = ScriptedTransport(_blocking_handler)
     ctx = FakeCtx()
-    register(ctx, adapter=UnitaresAdapter(transport), session_lookup=lambda _sid: None)
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), session_lookup=lambda _sid: None)
 
     ctx.hooks["pre_llm_call"](session_id="blocking-sync", model="m", platform="cli")
     t0 = time.monotonic()
@@ -327,7 +329,7 @@ async def test_hermes_timeout_bounds_active_event_loop_path(monkeypatch) -> None
 
     transport = ScriptedTransport(_stall_handler)
     ctx = FakeCtx()
-    register(ctx, adapter=UnitaresAdapter(transport), session_lookup=lambda _sid: None)
+    register(ctx, adapter=UnitaresAdapter.for_exclusive_owner(transport), session_lookup=lambda _sid: None)
 
     ctx.hooks["pre_llm_call"](session_id="nested-loop", model="m", platform="cli")
     t0 = time.monotonic()
@@ -368,7 +370,7 @@ def test_hermes_recovers_from_four_interleaved_faults_proving_counter_reset(
     ctx = FakeCtx()
     register(
         ctx,
-        adapter=UnitaresAdapter(transport),
+        adapter=UnitaresAdapter.for_exclusive_owner(transport),
         session_links=SessionLinks(tmp_path / "sessions.json"),
         session_lookup=lambda _sid: None,
     )
@@ -396,7 +398,7 @@ def test_hermes_session_restart_and_compaction_handoff_under_scores_off(tmp_path
     def _factory() -> UnitaresAdapter:
         t = ScriptedTransport(lambda _n, _args: unassessed, onboard_counter=onboard_counter)
         transports.append(t)
-        return UnitaresAdapter(t)
+        return UnitaresAdapter.for_exclusive_owner(t)
 
     # Process 1: 5 turns under scores_off, then finalize.
     ctx1 = FakeCtx()
@@ -483,7 +485,7 @@ def test_hermes_session_reset_clears_open_circuit_and_handles_onboard_stall(
 
         t = ScriptedTransport(_handler, onboard_handler=_onboard)
         transports.append(t)
-        return UnitaresAdapter(t)
+        return UnitaresAdapter.for_exclusive_owner(t)
 
     ctx = FakeCtx()
     register(
@@ -558,7 +560,7 @@ def test_openai_proxy_score_optional_conformance(regime: str, mode: str, caplog)
         raise AssertionError(regime)
 
     transport = ScriptedTransport(_handler)
-    adapter = UnitaresAdapter(transport)
+    adapter = UnitaresAdapter.for_exclusive_owner(transport)
     forwarded: list[httpx.Request] = []
 
     def _upstream(req: httpx.Request) -> httpx.Response:

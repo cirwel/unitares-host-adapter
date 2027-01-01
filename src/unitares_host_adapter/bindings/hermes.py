@@ -30,21 +30,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import tempfile
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from unitares_host_adapter.core import UnitaresAdapter
+from unitares_host_adapter.core import OnboardingInProgress, OwnershipRequired, UnitaresAdapter
 from unitares_host_adapter.types import LocalConfigError, MissingServerURLError
-
-# Adapter most recently touched by a hook. Returned from register() for backward
-# compatibility with early smoke tests; production state is kept per session in
-# _adapters.
-_adapter: Any = None
-_adapters: dict[str, Any] = {}
 
 _HOOK_TIMEOUT_SECONDS = 30.0
 _HOOK_FAILURE_LIMIT = 3
@@ -275,16 +272,6 @@ def inspect_awaitable(value: Any) -> bool:
     return inspect.isawaitable(value)
 
 
-def _session_key(kwargs: dict[str, Any]) -> str:
-    """Stable host key for a Hermes hook callback.
-
-    Turn hooks provide session_id; tool hooks may only provide task_id in some
-    Hermes versions/call sites, so fall back to task_id rather than dropping
-    opt-in governance coverage entirely.
-    """
-    return str(kwargs.get("session_id") or kwargs.get("task_id") or "")
-
-
 def _tool_success(kwargs: dict[str, Any]) -> bool:
     """Infer whether a Hermes post_tool_call result succeeded."""
     status = kwargs.get("status")
@@ -303,6 +290,42 @@ def _tool_success(kwargs: dict[str, Any]) -> bool:
             if parsed.get("success") is False:
                 return False
     return True
+
+
+def _turn_id(kwargs: dict[str, Any]) -> str:
+    value = kwargs.get("turn_id")
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+@dataclass
+class _Turn:
+    """One foreground turn. Tool hooks are ineligible until onboarding finishes."""
+
+    turn_id: str
+    started: float | None = None
+    counts_complete: bool = True
+    calls: int = 0
+    errors: int = 0
+    ms: float = 0.0
+
+    def count(self, success: bool, duration: Any) -> None:
+        self.calls += 1
+        self.errors += int(not success)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
+            try:
+                total = self.ms + duration
+            except OverflowError:
+                return
+            if math.isfinite(total):
+                self.ms = total
+
+    def afferents(self) -> dict[str, float]:
+        if self.started is None:
+            return {}
+        values: dict[str, float] = {"turn_wall_ms": round((time.monotonic() - self.started) * 1000)}
+        if self.turn_id and self.counts_complete:
+            values.update(turn_tool_calls=self.calls, turn_tool_errors=self.errors, turn_tool_ms=round(self.ms))
+        return values
 
 
 def register(
@@ -326,25 +349,89 @@ def register(
     Continuity: when a Hermes session descends from another (context
     compression, resume, delegated subagent), the new identity declares
     lineage to the predecessor's UNITARES UUID instead of starting unrelated.
-    ``post_tool_call`` only counts locally; the counts ride on the next turn
-    check-in as numeric ``sensor_data.afferents`` (no extra network calls).
+    Tool hooks require the foreground session and turn IDs. By default,
+    matched calls only contribute numeric observations to the turn check-in.
     """
-    global _adapter, _adapters
-    _adapters = {}
+    # Each registration owns its registry, even when two hosts use the same keys.
+    _adapters: dict[str, Any] = {}
+    creating: dict[str, object] = {}
+    startup: dict[str, tuple[str, str]] = {}
+    # Release can block. Drop callbacks during release, then wait for a new
+    # turn before allowing the same label to create another adapter.
+    retiring: set[str] = set()
+    retired: set[str] = set()
+    child_sessions: set[str] = set()
+    ambiguous: set[str] = set()
     failure_counts: dict[str, int] = {}
     open_circuits: set[str] = set()
+    adapter_lock = threading.Condition()
+    starting: set[str] = set()
     links = session_links if session_links is not None else SessionLinks(_default_links_path())
     lookup = session_lookup or _default_session_lookup
-    turn_counts: dict[str, dict[str, float]] = {}
-    turn_started: dict[str, float] = {}
+    turns: dict[str, _Turn] = {}
+    # After a hook timeout Hermes may skip starts but still send completions.
+    # Suppress recent duplicates locally without treating a completion as a start.
+    closed_turns: dict[str, deque[str]] = {}
     if adapter is not None:
         def factory() -> Any:
             return adapter
-
-        _adapter = adapter
     else:
         factory = adapter_factory or _build_default_adapter
-        _adapter = None
+
+    def _remember_closed(session_id: str, turn_id: str) -> None:
+        if turn_id:
+            closed_turns.setdefault(session_id, deque(maxlen=32)).append(turn_id)
+
+    def _session_key_locked(
+        kwargs: dict[str, Any], *, tool: bool = False, terminal: bool = False, opening: bool = False,
+    ) -> str:
+        """Reject conflicting lifecycle evidence, including later unlabelled tools."""
+        key = kwargs.get("session_id")
+        if not isinstance(key, str) or not key.strip():
+            return ""
+        turn = turns.get(key)
+        if (terminal or opening) and _turn_id(kwargs) in closed_turns.get(key, ()):
+            return ""
+        if terminal:
+            # Discard stale events before interpreting their role hints.
+            if turn and turn.turn_id != _turn_id(kwargs):
+                return ""
+        if tool:
+            if not turn or not turn.turn_id or turn.turn_id != _turn_id(kwargs):
+                return ""
+        platform = kwargs.get("platform")
+        candidate = _adapters.get(key)
+        if isinstance(candidate, UnitaresAdapter):
+            try:
+                candidate._require_owner()
+            except OwnershipRequired:
+                return ""
+        if tool and turn and turn.started is None:
+            # The host can resume while a timed-out start hook is still
+            # running. Partial observations must not look like a clean turn.
+            turn.counts_complete = False
+            return ""
+        initial_platform, _ = startup.get(key, ("", ""))
+        known_role = key in child_sessions or initial_platform == "subagent"
+        if key == kwargs.get("parent_session_id") or (
+            platform and (candidate is not None or initial_platform)
+            and (platform == "subagent") != known_role
+        ):
+            if terminal and not turn:
+                return ""  # An unmatched completion cannot retire the owner.
+            # No caller, including the parent, can safely use this route.
+            if isinstance(candidate, UnitaresAdapter):
+                try:
+                    candidate._retire(key, release=False)
+                except OwnershipRequired:
+                    return ""
+            ambiguous.add(key)
+            startup.pop(key, None)
+            _adapters.pop(key, None)
+            child_sessions.discard(key)
+            turns.pop(key, None)
+            closed_turns.pop(key, None)
+        return "" if key in ambiguous else key
 
     def _run_guarded(
         session_id: str,
@@ -352,15 +439,20 @@ def register(
         awaitable_factory: Callable[[], Any],
     ) -> tuple[bool, Any]:
         """Run fail-open and stop retrying after bounded consecutive failures."""
-        if session_id in open_circuits:
-            return False, None
+        with adapter_lock:
+            if session_id in open_circuits:
+                return False, None
         try:
             value = _run(awaitable_factory())
+        except (OnboardingInProgress, OwnershipRequired):
+            # A foreign dispatch must not open the owner's failure circuit.
+            return False, None
         except (Exception, asyncio.CancelledError) as exc:
-            count = failure_counts.get(session_id, 0) + 1
-            failure_counts[session_id] = count
-            if count >= _HOOK_FAILURE_LIMIT:
-                open_circuits.add(session_id)
+            with adapter_lock:
+                count = failure_counts.get(session_id, 0) + 1
+                failure_counts[session_id] = count
+                if count >= _HOOK_FAILURE_LIMIT:
+                    open_circuits.add(session_id)
             if count == 1 or count == _HOOK_FAILURE_LIMIT:
                 # Only local-config advice (missing URL, refused Host) is logged
                 # verbatim; its message is built locally. Other errors may carry
@@ -376,34 +468,57 @@ def register(
                     count >= _HOOK_FAILURE_LIMIT,
                 )
             return False, None
-        failure_counts.pop(session_id, None)
+        with adapter_lock:
+            failure_counts.pop(session_id, None)
         return True, value
 
-    def _adapter_for(session_id: str) -> Any:
-        global _adapter
-        if session_id not in _adapters:
-            _adapters[session_id] = factory()
-        _adapter = _adapters[session_id]
-        return _adapter
-
-    def _ensure_session(**kwargs: Any) -> Any:
-        session_id = _session_key(kwargs)
-        if not session_id or session_id in open_circuits:
-            return None
-        if session_id not in _adapters:
-            ok, adapter_for_session = _run_guarded(
-                session_id,
-                "adapter_factory",
-                lambda: _adapter_for(session_id),
-            )
-            if not ok:
+    def _new_adapter(session_id: str, is_child: bool, attempt: object) -> Any:
+        candidate = factory()
+        with adapter_lock:
+            if creating.get(session_id) is not attempt or session_id in ambiguous:
                 return None
-        else:
-            adapter_for_session = _adapter_for(session_id)
+            if isinstance(candidate, UnitaresAdapter):
+                candidate._reserve_session(session_id, fresh=True)
+            elif getattr(candidate, "session_id", None) is not None or any(
+                candidate is active for active in _adapters.values()
+            ):
+                raise PermissionError("each Hermes session requires its own adapter")
+            if is_child:
+                child_sessions.add(session_id)
+            retired.discard(session_id)
+            _adapters[session_id] = candidate
+        return candidate
+
+    def _ensure_session(session_id: str, kwargs: dict[str, Any], *, opening: _Turn | None = None) -> Any:
+        with adapter_lock:
+            if not session_id or session_id in open_circuits:
+                return None
+            if session_id in retiring or session_id in creating or session_id in ambiguous:
+                return None
+            if turns.get(session_id) is not opening:
+                return None  # Superseded or closed while the hook was pending.
+            if opening is None and session_id in retired:
+                return None
+            initial_platform, initial_parent = startup.get(session_id, ("", ""))
+            platform = str(kwargs.get("platform") or initial_platform or "hermes")
+            adapter_for_session = _adapters.get(session_id)
+            if adapter_for_session is None:
+                attempt = creating[session_id] = object()
+        if adapter_for_session is None:
+            try:
+                ok, adapter_for_session = _run_guarded(
+                    session_id, "adapter_factory",
+                    lambda: _new_adapter(session_id, platform == "subagent", attempt),
+                )
+            finally:
+                with adapter_lock:
+                    if creating.get(session_id) is attempt:
+                        del creating[session_id]
+            if not ok or adapter_for_session is None:
+                return None
         current = getattr(adapter_for_session, "session_id", None)
         if current == session_id:
             return adapter_for_session
-        platform = str(kwargs.get("platform") or "hermes")
         hook_model = kwargs.get("model")
         model = (
             hook_model
@@ -411,7 +526,17 @@ def register(
             else "unknown-model"
         )
         purpose = f"hermes:{platform}:{model}"
-        parent_uuid, spawn_reason, parent_session = _lineage_for(session_id, platform, kwargs)
+        parent_uuid, spawn_reason, parent_session = _lineage_for(
+            session_id, platform, kwargs.get("parent_session_id") or initial_parent
+        )
+        if spawn_reason == "compaction":
+            # The host has ended this binding, even if Core omitted its UUID
+            # or the next mint fails. Never retire a replacement by label.
+            with adapter_lock:
+                predecessor = _adapters.get(parent_session)
+            if predecessor is not None:
+                parent_uuid = getattr(predecessor, "agent_uuid", None)
+                _retire(parent_session, expected_adapter=predecessor)
         lineage: dict[str, Any] = {}
         if parent_uuid and spawn_reason:
             lineage = {"parent_agent_id": parent_uuid, "spawn_reason": spawn_reason}
@@ -432,25 +557,19 @@ def register(
         if not ok:
             return None
         links.set(session_id, getattr(adapter_for_session, "agent_uuid", None))
-        if spawn_reason == "compaction" and parent_session and parent_session in _adapters:
-            # The compressed-away session never gets on_session_finalize, so
-            # retire its in-process adapter here.
-            _retire(parent_session)
         return adapter_for_session
 
     def _lineage_for(
-        session_id: str, platform: str, kwargs: dict[str, Any]
+        session_id: str, platform: str, parent_hint: Any
     ) -> tuple[Optional[str], Optional[str], str]:
         """(parent UUID, spawn_reason, parent Hermes session) for a new identity."""
         try:
             info = lookup(session_id) or {}
         except Exception:
             info = {}
-        parent_session = str(info.get("parent_session_id") or kwargs.get("parent_session_id") or "")
+        parent_session = str(info.get("parent_session_id") or parent_hint or "")
         if parent_session and parent_session != session_id:
             parent_uuid = links.get(parent_session)
-            if not parent_uuid:
-                return None, None, parent_session
             if platform == "subagent":
                 return parent_uuid, "subagent", parent_session
             if info.get("parent_end_reason") == "compression":
@@ -463,56 +582,112 @@ def register(
             return own_uuid, "explicit", session_id
         return None, None, ""
 
-    def _retire(session_id: str) -> None:
+    def _retire(session_id: str, *, expected_adapter: Any = None) -> None:
         """Release presence and drop the adapter for a Hermes session; never raises."""
-        adapter_for_session = _adapters.pop(session_id, None)
-        turn_counts.pop(session_id, None)
-        turn_started.pop(session_id, None)
+        with adapter_lock:
+            if session_id in retiring or session_id in ambiguous:
+                return
+            adapter_for_session = _adapters.get(session_id)
+            if expected_adapter is not None and adapter_for_session is not expected_adapter:
+                return
+            pending_release = None
+            if isinstance(adapter_for_session, UnitaresAdapter):
+                try:
+                    pending_release = adapter_for_session._retire(session_id, release=True)
+                except OwnershipRequired:
+                    return  # Keep the real owner's registry entry intact.
+            retiring.add(session_id)
+            creating.pop(session_id, None)
+            startup.pop(session_id, None)
+            _adapters.pop(session_id, None)
+            child_sessions.discard(session_id)
+            turns.pop(session_id, None)
+            closed_turns.pop(session_id, None)
         try:
-            if adapter_for_session is not None:
+            if isinstance(adapter_for_session, UnitaresAdapter):
+                if pending_release is not None:
+                    _run(pending_release)
+            elif adapter_for_session is not None:
                 release = getattr(adapter_for_session, "release_presence", None)
-                if release is not None:
-                    _run(release())
-                _run(adapter_for_session.on_session_end(session_id))
+                try:
+                    if release is not None:
+                        _run(release())
+                finally:
+                    _run(adapter_for_session.on_session_end(session_id))
         except (Exception, asyncio.CancelledError) as exc:
             _LOGGER.warning(
                 "UNITARES Hermes session finalization failed (%s); continuing fail-open",
                 type(exc).__name__,
             )
         finally:
-            failure_counts.pop(session_id, None)
-            open_circuits.discard(session_id)
+            with adapter_lock:
+                failure_counts.pop(session_id, None)
+                open_circuits.discard(session_id)
+                retired.add(session_id)
+                retiring.remove(session_id)
 
     def pre_llm_call(**kwargs: Any) -> None:
-        _ensure_session(**kwargs)
-        session_id = _session_key(kwargs)
-        if session_id:
-            # After onboarding, so a first turn's wall time excludes the mint.
-            turn_started[session_id] = time.monotonic()
-        return None
+        turn = _Turn(_turn_id(kwargs))
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs, opening=True)
+            if not session_id or session_id in retiring:
+                return
+            current = turns.get(session_id)
+            if current and current.turn_id == turn.turn_id:
+                if session_id in starting or (turn.turn_id and current.started is not None):
+                    return  # Repeated start for the same foreground turn.
+                turn.counts_complete = current.counts_complete
+            elif current:
+                _remember_closed(session_id, current.turn_id)
+            # Replace even on missing IDs or failed onboarding. Hermes can
+            # abandon a timed-out hook while its worker is still running.
+            turns[session_id] = turn
+            # A previous hook worker may still be creating the session. Wait
+            # without holding the registry lock, then recheck this caller.
+            if session_id in starting:
+                ready = adapter_lock.wait_for(lambda: session_id not in starting, _HOOK_TIMEOUT_SECONDS)
+                if not ready or turns.get(session_id) is not turn or not _session_key_locked(kwargs):
+                    return
+            starting.add(session_id)
+        try:
+            active = _ensure_session(session_id, kwargs, opening=turn)
+            with adapter_lock:
+                if turns.get(session_id) is turn and active is not None and _adapters.get(session_id) is active:
+                    turn.started = time.monotonic()
+        finally:
+            with adapter_lock:
+                starting.remove(session_id)
+                adapter_lock.notify_all()
 
-    def _turn_afferents(session_id: str) -> dict[str, float]:
-        counts = turn_counts.pop(session_id, None) or {}
-        started = turn_started.pop(session_id, None)
-        afferents = {
-            "turn_tool_calls": counts.get("calls", 0),
-            "turn_tool_errors": counts.get("errors", 0),
-            "turn_tool_ms": round(counts.get("ms", 0.0)),
-        }
-        if started is not None:
-            afferents["turn_wall_ms"] = round((time.monotonic() - started) * 1000)
-        return afferents
+    def on_session_end(**kwargs: Any) -> None:
+        """Hermes also ends interrupted turns here, without post_llm_call."""
+        with adapter_lock:
+            key = kwargs.get("session_id")
+            if not isinstance(key, str) or key not in turns:
+                return
+            session_id = _session_key_locked(kwargs, terminal=True)
+            if session_id:
+                _remember_closed(session_id, turns.pop(session_id).turn_id)
 
     def post_llm_call(**kwargs: Any) -> None:
-        session_id = _session_key(kwargs)
-        adapter_for_session = _ensure_session(**kwargs)
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs, terminal=True)
+            if not session_id:
+                return
+            if session_id in retired or session_id in retiring:
+                return
+            turn = turns.pop(session_id, None)
+            _remember_closed(session_id, _turn_id(kwargs))
+            adapter_for_session = _adapters.get(session_id)
+            if getattr(adapter_for_session, "session_id", None) != session_id:
+                adapter_for_session = None
+        # A legacy host or a session rotated mid-turn may supply only a
+        # completion. Preserve its check-in without opening a tool route.
         if adapter_for_session is None:
-            turn_counts.pop(session_id, None)
-            turn_started.pop(session_id, None)
-            return None
-        if not enable_turn_checkin:
-            return None
-        afferents = _turn_afferents(session_id)
+            adapter_for_session = _ensure_session(session_id, kwargs)
+        if adapter_for_session is None or not enable_turn_checkin:
+            return
+        afferents = turn.afferents() if turn else {}
         _run_guarded(
             session_id,
             "turn_checkin",
@@ -527,16 +702,27 @@ def register(
         )
         return None
 
+    def _tool_adapter(kwargs: dict[str, Any], *, success: bool | None = None) -> Any:
+        # Background reviews share the session but never open a foreground
+        # turn. A tool callback cannot create a binding or select by task ID.
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs, tool=True)
+            if not session_id:
+                return None
+            if success is not None:
+                turns[session_id].count(success, kwargs.get("duration_ms"))
+            return _adapters.get(session_id)
+
     def pre_tool_call(**kwargs: Any) -> Optional[dict[str, str]]:
         if not enable_gate:
             return None
-        adapter_for_session = _ensure_session(**kwargs)
+        adapter_for_session = _tool_adapter(kwargs)
         if adapter_for_session is None:
             return None
         tool_name = kwargs.get("tool_name", "")
         args = kwargs.get("args", {}) or {}
         ok, directive = _run_guarded(
-            _session_key(kwargs),
+            kwargs["session_id"],
             "tool_gate",
             lambda: adapter_for_session.gate(tool_name, args),
         )
@@ -544,31 +730,15 @@ def register(
             return None
         return directive.as_dict() if directive else None
 
-    def _count_tool(**kwargs: Any) -> None:
-        """Count one finished tool call for this turn; local only, no text kept."""
-        session_id = _session_key(kwargs)
-        if not session_id:
-            return
-        counts = turn_counts.setdefault(session_id, {"calls": 0, "errors": 0, "ms": 0.0})
-        counts["calls"] += 1
-        if not _tool_success(kwargs):
-            counts["errors"] += 1
-        duration = kwargs.get("duration_ms")
-        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
-            counts["ms"] += float(duration)
-
     def post_tool_call(**kwargs: Any) -> None:
         try:
-            _count_tool(**kwargs)
+            success = _tool_success(kwargs)
+            adapter_for_session = _tool_adapter(kwargs, success=success)
         except Exception:
-            pass
-        if not enable_outcomes:
-            return None
-        adapter_for_session = _ensure_session(**kwargs)
-        if adapter_for_session is None:
+            return  # Malformed host telemetry must not interrupt a tool call.
+        if not enable_outcomes or adapter_for_session is None:
             return None
         tool_name = kwargs.get("tool_name", "")
-        success = _tool_success(kwargs)
         details = {
             "status": kwargs.get("status") or ("ok" if success else "error"),
             "error_type": kwargs.get("error_type") or "",
@@ -577,7 +747,7 @@ def register(
             "verification_source": "hook_observation",
         }
         _run_guarded(
-            _session_key(kwargs),
+            kwargs["session_id"],
             "tool_outcome",
             lambda: adapter_for_session.outcome_event(
                 tool_name, success=success, details=details
@@ -588,14 +758,14 @@ def register(
     def transform_tool_result(**kwargs: Any) -> Any:
         if not enable_ambient:
             return kwargs.get("result")
-        adapter_for_session = _ensure_session(**kwargs)
+        adapter_for_session = _tool_adapter(kwargs)
         if adapter_for_session is None:
             return kwargs.get("result")
         tool_name = kwargs.get("tool_name", "")
         args = kwargs.get("args", {}) or {}
         result = kwargs.get("result")
         ok, annotated = _run_guarded(
-            _session_key(kwargs),
+            kwargs["session_id"],
             "tool_annotation",
             lambda: adapter_for_session.annotate(tool_name, args, result),
         )
@@ -604,15 +774,20 @@ def register(
         return annotated.render() if annotated.annotation else result
 
     def on_session_start(**kwargs: Any) -> None:
-        # Hermes fires this before inserting the session row and omits parent
-        # metadata. Minting here would permanently lose child lineage: later
-        # hooks see an already-bound session and cannot amend its declaration.
-        # pre_llm_call runs after row creation and supplies parent_session_id.
-        # A session opened without a turn therefore creates no server identity.
-        return None
+        # Startup may precede the session row. Retain only routing hints and
+        # defer minting until a turn, when the host can supply full lineage.
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs)
+            if session_id and session_id not in _adapters and session_id not in retiring:
+                platform, parent = startup.get(session_id, ("", ""))
+                startup[session_id] = (
+                    str(kwargs.get("platform") or platform),
+                    str(kwargs.get("parent_session_id") or parent),
+                )
 
     def _close_session(**kwargs: Any) -> None:
-        session_id = str(kwargs.get("session_id") or "")
+        with adapter_lock:
+            session_id = _session_key_locked(kwargs)
         if not session_id:
             return None
         _retire(session_id)
@@ -627,15 +802,16 @@ def register(
     if enable_ambient:
         ctx.register_hook("transform_tool_result", transform_tool_result)
     ctx.register_hook("on_session_start", on_session_start)
+    ctx.register_hook("on_session_end", on_session_end)
     ctx.register_hook("on_session_finalize", _close_session)
     ctx.register_hook("on_session_reset", _close_session)
 
-    return _adapter
+    return adapter
 
 
 def _build_default_adapter() -> UnitaresAdapter:
     """Construct an adapter wired to the Hermes-safe per-call transport."""
-    return UnitaresAdapter(
+    return UnitaresAdapter.for_exclusive_owner(
         _PerCallStreamableHTTPTransport.from_env(),
         agent_label="Hermes Agent",
         model_type="unknown-model",
@@ -652,7 +828,7 @@ def build_adapter(mcp_url: str, *, bearer: Optional[str] = None) -> UnitaresAdap
     url = (mcp_url or "").strip()
     if not url:
         raise ValueError("a UNITARES MCP URL is required")
-    return UnitaresAdapter(
+    return UnitaresAdapter.for_exclusive_owner(
         _PerCallStreamableHTTPTransport(url, bearer=bearer or None),
         agent_label="Hermes Agent",
         model_type="unknown-model",
